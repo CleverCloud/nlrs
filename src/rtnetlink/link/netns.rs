@@ -51,7 +51,8 @@ pub struct SetNetnsInput<'a> {
 /// `IFLA_NET_NS_FD`.
 ///
 /// This is the netlink equivalent of `ip link set dev <iface> netns <name>`.
-/// The descriptor is only read while the request is built, it must stay open until then.
+/// The kernel resolves the descriptor when it processes the request, so it must stay open until
+/// the request has been sent, that is until `call()` returns.
 pub struct SetNetnsMsgBuilder<'a, Buffer: std::io::Write> {
     pub buffer: &'a mut Buffer,
     pub nl_msg_header: NlMsgHeader,
