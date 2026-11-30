@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `AddAddressMsgBuilder::set_mask` and `DelAddressMsgBuilder::set_mask` set the prefix length without `unsafe`: they return `InvalidPrefixLength` for a prefix above 32 (ipv4) or 128 (ipv6) and leave the mask unchanged.
 - Address dumps parse the address flags and scope: `AddressDetails` gains `flags` (the `IFA_FLAGS` attribute when present, `ifa_flags` otherwise, see `address_flags`) and `scope`, `RawAddressDetails` gains the raw `flags` and `scope` of `ifaddrmsg`, and `IFA_FLAGS` is read into `AddressAttribute::Flags`.
 - `netlink::socket::SOCK_CLOEXEC`, exported next to `SOCK_RAW`, to pass to `NlSocket::open_with_flags`.
+- `netlink::socket::SOCK_NONBLOCK` opens a non-blocking netlink socket through `NlSocket::open_with_flags`.
 
 ### ✍️ Changed
 
@@ -43,6 +44,8 @@ Code that reads datagrams from non-kernel senders, such as `NETLINK_USERSOCK` pe
 A string attribute with no payload is reported as unparsable, like any other attribute of the wrong size.
 - The reply iterator `NlMsgIter` no longer panics on an `NLMSG_NOOP` message: it skips the message and continues with the next one. A `NLMSG_NOOP` whose length is shorter than the netlink header is reported as an `InvalidData` I/O error.
 - `NlSocket` now closes descriptor 0 on `close()` and on drop. It used 0 as its "already closed" marker, so a socket opened in a process whose stdin was closed was never closed; the marker is now `-1`.
+- `AsyncNetlinkSocket::new` sets `O_NONBLOCK` on the socket before registering it with tokio.
+A socket opened with `NlSocket::open` or `NetlinkSocket::new_vectored` is blocking, and a `recv` on it blocked the runtime worker instead of returning `WouldBlock`.
 
 ## 0.2.5 - 2026-11-25
 

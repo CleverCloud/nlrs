@@ -270,10 +270,43 @@ pub struct AsyncNetlinkSocket<Snd: Write + AsRef<[u8]>, Rcv: Write + AsRef<[u8]>
 impl<Snd: Write + AsRef<[u8]>, Rcv: Write + AsRef<[u8]> + AsMut<[u8]>>
     AsyncNetlinkSocket<Snd, Rcv>
 {
+    /// register a netlink socket in the tokio reactor
+    ///
+    /// tokio needs a non-blocking file descriptor, so this sets `O_NONBLOCK` on the
+    /// socket, whatever flags it was opened with: a blocking socket would block the
+    /// runtime worker on `recv` instead of returning `WouldBlock`. The flag is a file
+    /// status flag, shared with every duplicate of the descriptor. A socket opened
+    /// with [`crate::netlink::socket::SOCK_NONBLOCK`] through
+    /// [`NlSocket::open_with_flags`] is already non-blocking.
     pub fn new(socket: NetlinkSocket<Snd, Rcv, NlSocket>) -> Result<Self, std::io::Error> {
+        set_nonblocking(socket.socket.fd)?;
         let socket = unsafe { tokio::io::unix::AsyncFd::register(socket)? };
         Ok(Self { socket })
     }
+}
+
+/// add `O_NONBLOCK` to the file status flags of `fd`
+#[cfg(all(target_os = "linux", feature = "tokio-socket"))]
+fn set_nonblocking(fd: std::ffi::c_int) -> Result<(), std::io::Error> {
+    use std::ffi::c_int;
+
+    unsafe extern "C" {
+        fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+    }
+
+    const F_GETFL: c_int = 3;
+    const F_SETFL: c_int = 4;
+    // Linux defines SOCK_NONBLOCK as O_NONBLOCK on every architecture Rust targets.
+    const O_NONBLOCK: c_int = crate::netlink::socket::SOCK_NONBLOCK;
+
+    let flags = unsafe { fcntl(fd, F_GETFL) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & O_NONBLOCK == 0 && unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "tokio-socket"))]

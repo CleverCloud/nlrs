@@ -273,3 +273,50 @@ mod kernel {
         assert!(!links.is_empty());
     }
 }
+
+/// `O_NONBLOCK` handling of sockets registered with tokio
+#[cfg(target_os = "linux")]
+mod nonblock {
+    use super::super::*;
+    use crate::netlink::socket::{NlSocketType, SOCK_NONBLOCK};
+    use std::ffi::c_int;
+
+    unsafe extern "C" {
+        fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+    }
+
+    const F_GETFL: c_int = 3;
+
+    fn is_nonblocking(fd: c_int) -> bool {
+        let flags = unsafe { fcntl(fd, F_GETFL) };
+        assert_ne!(flags, -1, "fcntl: {}", std::io::Error::last_os_error());
+        flags & SOCK_NONBLOCK != 0
+    }
+
+    #[test]
+    fn sock_nonblock_opens_a_nonblocking_socket() {
+        let blocking = NlSocket::open(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
+        assert!(!is_nonblocking(blocking.fd));
+
+        let socket = NlSocket::open_with_flags(NlSocketType::NETLINK_ROUTE, SOCK_NONBLOCK)
+            .expect("open netlink socket");
+        assert!(is_nonblocking(socket.fd));
+    }
+
+    #[cfg(feature = "tokio-socket")]
+    #[test]
+    fn async_socket_sets_nonblocking() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .expect("build tokio runtime");
+        let _guard = runtime.enter();
+
+        let socket =
+            NetlinkSocket::new_vectored(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
+        assert!(!is_nonblocking(socket.socket.fd));
+
+        let socket = AsyncNetlinkSocket::new(socket).expect("register netlink socket");
+        assert!(is_nonblocking(socket.socket.get_ref().socket.fd));
+    }
+}
