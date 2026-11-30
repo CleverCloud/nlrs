@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GetLinkMsgBuilder` gets one link by index or by name (`GetLinkInput`) with a single `RTM_GETLINK` request instead of a full dump.
 - `link::mtu::SetMtuMsgBuilder` sets the mtu of a link (`IFLA_MTU`), like `ip link set dev <iface> mtu <mtu>`.
 - `link::name::SetNameMsgBuilder` renames a link (`IFLA_IFNAME`), like `ip link set dev <iface> name <name>`.
+- `link::netns::SetNetnsMsgBuilder` moves an existing link to another network namespace (`IFLA_NET_NS_FD`), like `ip link set dev <iface> netns <name>`. `IFLA_NET_NS_FD` was only usable when creating a veth.
 
 ### ✍️ Changed
 

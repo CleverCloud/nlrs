@@ -8,6 +8,7 @@ pub mod mac;
 pub mod master;
 pub mod mtu;
 pub mod name;
+pub mod netns;
 mod state;
 pub mod veth;
 pub mod vlan;
