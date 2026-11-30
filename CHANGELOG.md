@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `link::netns::SetNetnsMsgBuilder` moves an existing link to another network namespace (`IFLA_NET_NS_FD`), like `ip link set dev <iface> netns <name>`. `IFLA_NET_NS_FD` was only usable when creating a veth.
 - `AddAddressMsgBuilder::set_mask` and `DelAddressMsgBuilder::set_mask` set the prefix length without `unsafe`: they return `InvalidPrefixLength` for a prefix above 32 (ipv4) or 128 (ipv6) and leave the mask unchanged.
 - Address dumps parse the address flags and scope: `AddressDetails` gains `flags` (the `IFA_FLAGS` attribute when present, `ifa_flags` otherwise, see `address_flags`) and `scope`, `RawAddressDetails` gains the raw `flags` and `scope` of `ifaddrmsg`, and `IFA_FLAGS` is read into `AddressAttribute::Flags`.
+- `netlink::socket::SOCK_CLOEXEC`, exported next to `SOCK_RAW`, to pass to `NlSocket::open_with_flags`.
 
 ### ✍️ Changed
 
@@ -29,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NetnsInnerExecutionError` is now `#[repr(C, u32)]` and its discriminants start at 1.
 - **Behavior change:** `NlSocket::recv`, and so its `Read` implementation, only returns datagrams the kernel sent: a datagram from another netlink port is silently dropped and reading goes on.
 Code that reads datagrams from non-kernel senders, such as `NETLINK_USERSOCK` peers or udev events on `NETLINK_KOBJECT_UEVENT` multicast group 2, no longer receives them through `recv` or `Read` and must use `NlSocket::recv_from`.
+- **Behaviour change:** `NlSocket::open` now opens the socket with `SOCK_CLOEXEC`, so `NlSocket::new` and `NetlinkSocket::new_vectored` sockets are no longer inherited by programs started with `exec` (`Command::spawn`, ...). A forked child that does not `exec` still holds a copy. Call `NlSocket::open_with_flags(bus, 0)` to keep an inheritable descriptor; `open_with_flags` itself is unchanged.
 
 ### ⛑️ Fixed
 

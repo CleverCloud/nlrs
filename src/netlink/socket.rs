@@ -54,6 +54,14 @@ pub const AF_NETLINK: i32 = 16;
 pub const SOL_NETLINK: i32 = 270;
 pub const NL_SOCKET_AUTOPID: u32 = 0;
 pub const SOCK_RAW: i32 = 3;
+/// Socket type flag that atomically sets close-on-exec on the new descriptor
+/// (`SOCK_CLOEXEC` from `<sys/socket.h>`), for use with [`NlSocket::open_with_flags`].
+#[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
+pub const SOCK_CLOEXEC: i32 = 0o2_000_000;
+/// Socket type flag that atomically sets close-on-exec on the new descriptor
+/// (`SOCK_CLOEXEC` from `<sys/socket.h>`), for use with [`NlSocket::open_with_flags`].
+#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+pub const SOCK_CLOEXEC: i32 = 0x40_0000;
 pub const NL_SOCKET_DUMP_SIZE: usize = i16::MAX as usize + 1;
 // TODO NL_SOCKET_BUFFER_SIZE (sysconf(_SC_PAGESIZE) < 8192L ? sysconf(_SC_PAGESIZE) : 8192L)
 
@@ -141,8 +149,12 @@ impl core::fmt::Display for NlSocketError {
 impl core::error::Error for NlSocketError {}
 
 impl NlSocket {
+    /// open a netlink socket with [`SOCK_CLOEXEC`] set
+    ///
+    /// the descriptor is closed on `exec`, so spawned programs do not inherit it.
+    /// use [`NlSocket::open_with_flags`] with `0` to get an inheritable descriptor.
     pub fn open(bus: NlSocketType) -> Result<NlSocket, NlSocketError> {
-        Self::open_with_flags(bus, 0)
+        Self::open_with_flags(bus, SOCK_CLOEXEC)
     }
 
     pub fn open_with_flags(bus: NlSocketType, flags: i32) -> Result<Self, NlSocketError> {
@@ -379,5 +391,33 @@ mod tests {
     #[test]
     fn close_closes_descriptor_zero() {
         assert_eq!(release_descriptor_zero_in_child(NlSocket::close), 0);
+    }
+
+    const FD_CLOEXEC: c_int = 1;
+
+    fn has_cloexec(socket: &NlSocket) -> bool {
+        let flags = unsafe { fcntl(socket.fd, F_GETFD) };
+        assert!(
+            flags >= 0,
+            "fcntl(F_GETFD): {}",
+            std::io::Error::last_os_error()
+        );
+        flags & FD_CLOEXEC != 0
+    }
+
+    #[test]
+    fn open_sets_close_on_exec() {
+        let socket = NlSocket::open(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
+        assert!(has_cloexec(&socket), "NlSocket::open must set FD_CLOEXEC");
+    }
+
+    #[test]
+    fn open_with_flags_keeps_caller_flags() {
+        let socket =
+            NlSocket::open_with_flags(NlSocketType::NETLINK_ROUTE, 0).expect("open netlink socket");
+        assert!(
+            !has_cloexec(&socket),
+            "open_with_flags(bus, 0) must leave FD_CLOEXEC clear"
+        );
     }
 }
