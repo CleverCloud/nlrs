@@ -36,8 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Code that reads datagrams from non-kernel senders, such as `NETLINK_USERSOCK` peers or udev events on `NETLINK_KOBJECT_UEVENT` multicast group 2, no longer receives them through `recv` or `Read` and must use `NlSocket::recv_from`.
 - **Behaviour change:** `NlSocket::open` now opens the socket with `SOCK_CLOEXEC`, so `NlSocket::new` and `NetlinkSocket::new_vectored` sockets are no longer inherited by programs started with `exec` (`Command::spawn`, ...). A forked child that does not `exec` still holds a copy. Call `NlSocket::open_with_flags(bus, 0)` to keep an inheritable descriptor; `open_with_flags` itself is unchanged.
 - `NlMsgHeaderParseError` gains the `DumpInterrupted` variant, and `NetnsInnerExecutionError` gains `ResponseErrorHeaderParseDumpInterrupted` to carry it out of a network namespace. Code matching either enum exhaustively must handle the new variant.
-- **Breaking:** `NlMsgHeaderParseError::Netlink(i32)` becomes `NlMsgHeaderParseError::Netlink(i32, NlExtAck)`; the errno is unchanged. Errors reported from inside a network namespace execution keep the errno only.
-- An `NLMSG_ERROR` message too short to hold its header or its error code is reported as an `Io` error instead of underflowing its length.
+- **Breaking:** `NlMsgHeaderParseError::Netlink(i32)` becomes `NlMsgHeaderParseError::Netlink(i32, NlExtAck)`; the errno is unchanged. Errors coming back through `execute_into_netns`, `async_execute_into_netns` and their `_closing_descriptors` variants do not carry the extended acknowledgement yet: they keep the errno only, with an empty `NlExtAck`.
 
 ### ⛑️ Fixed
 
@@ -53,6 +52,7 @@ A string attribute with no payload is reported as unparsable, like any other att
 - `AsyncNetlinkSocket::new` sets `O_NONBLOCK` on the socket before registering it with tokio.
 A socket opened with `NlSocket::open` or `NetlinkSocket::new_vectored` is blocking, and a `recv` on it blocked the runtime worker instead of returning `WouldBlock`.
 - Parsing a reply that carries `NLM_F_DUMP_INTR` now returns `NlMsgHeaderParseError::DumpInterrupted` and stops, instead of returning an interrupted, inconsistent dump as complete. The error is retryable: discard what was read and send the dump request again.
+- An `NLMSG_ERROR` message too short to hold its header or its error code is reported as an `Io` error instead of underflowing its length.
 
 ## 0.2.5 - 2026-11-25
 
