@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `netlink::utils::AnyBitPattern`, an unsafe marker trait for types for which every byte pattern of their size is a valid value. It is implemented for the integer types, arrays of them, and the crate's message headers and attribute structures.
 - `NlSocket::recv_from` receives a datagram and returns the netlink address of its sender.
 - Link dumps parse `IFLA_MASTER` into `LinkAttribute::Master`, the index of the bridge or bond a link is enslaved to.
+- Link dumps parse `IFLA_LINKINFO` into `LinkAttribute::LinkInfo`, which carries the link kind (`IFLA_INFO_KIND`: `bridge`, `tun`, `veth`, ...) and the slave kind (`IFLA_INFO_SLAVE_KIND`).
 
 ### ✍️ Changed
 
