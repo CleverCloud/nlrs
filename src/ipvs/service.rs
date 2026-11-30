@@ -77,7 +77,8 @@ pub enum ServiceAttribute {
     // TODO Stats(),
     PersistenceEngine(String),
     // TODO Stats64(),
-    Other(u16),
+    /// an attribute this crate does not model: its type and its payload, without padding
+    Other(u16, Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -165,10 +166,9 @@ pub fn read_get_service_attr(
         )
         .map(ServiceAttribute::PersistenceEngine),
 
-        other => {
-            crate::netlink::utils::skip_n_bytes(reader, attribute.len as usize)?;
-            Ok(ServiceAttribute::Other(other))
-        }
+        other => crate::netlink::attr::read_vec_attr(reader, attribute.len as usize)
+            .map_err(crate::ResponseError::from)
+            .map(|payload| ServiceAttribute::Other(other, payload)),
     }
 }
 
@@ -645,5 +645,43 @@ impl<'a, Buffer: std::io::Write> GenericMessageBuilder<'a>
     ) -> Result<Self::Output, crate::ResponseError<Self::ParseError>> {
         crate::netlink::msg::validate_ack(reader)
             .map_err(crate::ResponseError::<Self::ParseError>::HeaderParse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netlink::attr::{NlAttribute, write_be_u16_attr, write_slice_attr, write_u16_attr};
+
+    #[test]
+    fn service_keeps_unknown_attribute_payload() {
+        let mut nested = Vec::new();
+        write_u16_attr(&mut nested, service_attributes::IPVS_SVC_ATTR_AF, 2).unwrap();
+        // 5 bytes payload, padded to 8 on the wire
+        write_slice_attr(&mut nested, 0x7ff0, &[1, 2, 3, 4, 5]).unwrap();
+        write_be_u16_attr(&mut nested, service_attributes::IPVS_SVC_ATTR_PORT, 80).unwrap();
+
+        let mut bytes = Vec::new();
+        crate::genetlink::msg::GeNlMsgHeader::new(0, 0)
+            .write(&mut bytes)
+            .unwrap();
+        NlAttribute {
+            len: (NlAttribute::SIZE + nested.len()) as u16,
+            r#type: super::super::cmd_attributes::IPVS_CMD_ATTR_SERVICE,
+        }
+        .write(&mut bytes)
+        .unwrap();
+        bytes.extend_from_slice(&nested);
+
+        let attributes =
+            read_get_service_msg(&mut bytes.as_slice(), bytes.len()).expect("service should parse");
+        assert_eq!(
+            attributes,
+            [
+                ServiceAttribute::AddressFamily(2),
+                ServiceAttribute::Other(0x7ff0, vec![1, 2, 3, 4, 5]),
+                ServiceAttribute::Port(80),
+            ]
+        );
     }
 }

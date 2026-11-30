@@ -449,7 +449,8 @@ pub enum RouteAttribute {
     CacheInfo(RtaCacheInfo),
     Table(RouteTable),
     Preference(u8),
-    Other(u16),
+    /// an attribute this crate does not model: its type and its payload, without padding
+    Other(u16, Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -545,10 +546,9 @@ pub fn read_route_attr(
         )
         .map(RouteAttribute::Preference),
 
-        other => {
-            crate::netlink::utils::skip_n_bytes(reader, attribute.len as usize)?;
-            Ok(RouteAttribute::Other(other))
-        }
+        other => crate::netlink::attr::read_vec_attr(reader, attribute.len as usize)
+            .map_err(crate::ResponseError::from)
+            .map(|payload| RouteAttribute::Other(other, payload)),
     }
 }
 
@@ -1103,5 +1103,49 @@ impl<'a, Buffer: std::io::Write> MessageBuilder<'a> for DelGatewayMsgBuilder<'a,
     ) -> Result<Self::Output, crate::ResponseError<Self::ParseError>> {
         crate::netlink::msg::validate_ack(reader)
             .map_err(crate::ResponseError::<Self::ParseError>::HeaderParse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netlink::attr::{write_slice_attr, write_u32_attr};
+
+    #[test]
+    fn route_keeps_unknown_attribute_payload() {
+        let mut attributes = Vec::new();
+        write_u32_attr(&mut attributes, route_attributes::RTA_OIF, 7).unwrap();
+        // 5 bytes payload, padded to 8 on the wire
+        write_slice_attr(&mut attributes, 0x7ff0, &[1, 2, 3, 4, 5]).unwrap();
+        write_u32_attr(&mut attributes, route_attributes::RTA_PRIORITY, 100).unwrap();
+
+        let mut bytes = Vec::new();
+        RtMsg::new_with_family(super::super::IpFamily::AF_INET)
+            .write(&mut bytes)
+            .unwrap();
+        bytes.extend_from_slice(&attributes);
+
+        let route = read_route_msg(&mut bytes.as_slice(), bytes.len()).expect("route should parse");
+        let others: Vec<(u16, &[u8])> = route
+            .attributes
+            .iter()
+            .filter_map(|a| match a {
+                RouteAttribute::Other(r#type, payload) => Some((*r#type, payload.as_slice())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(others, [(0x7ff0, &[1, 2, 3, 4, 5][..])]);
+        assert!(
+            matches!(
+                route.attributes.as_slice(),
+                [
+                    RouteAttribute::OutInterface(7),
+                    RouteAttribute::Other(..),
+                    RouteAttribute::Priority(100),
+                ]
+            ),
+            "attributes: {:?}",
+            route.attributes
+        );
     }
 }
