@@ -419,10 +419,88 @@ mod tests {
         bytes
     }
 
-    fn parse_dump(bytes: &[u8]) -> Vec<LinkDetails> {
+    fn try_parse_dump(
+        bytes: &[u8],
+    ) -> Result<Vec<LinkDetails>, crate::ResponseError<GetLinkParseError>> {
         let mut reader = bytes;
         <GetAllLinkMsgBuilder<'_, Vec<u8>> as MessageBuilder>::parse_response(&mut reader)
-            .expect("dump should parse")
+    }
+
+    fn parse_dump(bytes: &[u8]) -> Vec<LinkDetails> {
+        try_parse_dump(bytes).expect("dump should parse")
+    }
+
+    /// a dump of one link whose `IFLA_LINKINFO` carries `nested` as is, followed by `IFLA_MTU`
+    ///
+    /// the netlink message and `IFLA_LINKINFO` lengths are consistent, only `nested` may not be
+    fn dump_with_link_info(nested: &[u8]) -> Vec<u8> {
+        use crate::netlink::attr::NlAttribute;
+
+        let mut attributes = Vec::new();
+        write_string_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_IFNAME,
+            "lo",
+        )
+        .unwrap();
+        NlAttribute {
+            len: (NlAttribute::SIZE + nested.len()) as u16,
+            r#type: super::super::link_attributes::IFLA_LINKINFO,
+        }
+        .write(&mut attributes)
+        .unwrap();
+        attributes.extend_from_slice(nested);
+        write_u32_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_MTU,
+            1500,
+        )
+        .unwrap();
+
+        let mut bytes = link_message(1, &attributes);
+        bytes.extend(done_message());
+        bytes
+    }
+
+    fn assert_unparsable_link_info(nested: &[u8]) {
+        let result = try_parse_dump(&dump_with_link_info(nested));
+        assert!(
+            matches!(
+                result,
+                Err(crate::ResponseError::ProtocolParse(
+                    GetLinkParseError::UnparsableLinkInfo
+                ))
+            ),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn link_info_rejects_nested_attribute_shorter_than_its_header() {
+        // len 2 < NlAttribute::SIZE
+        let mut nested = Vec::new();
+        nested.extend_from_slice(&2u16.to_ne_bytes());
+        nested.extend_from_slice(&super::super::link_info_attributes::IFLA_INFO_KIND.to_ne_bytes());
+        assert_unparsable_link_info(&nested);
+    }
+
+    #[test]
+    fn link_info_rejects_nested_attribute_longer_than_its_parent() {
+        // claims 16 bytes, IFLA_LINKINFO only carries 8
+        let mut nested = Vec::new();
+        nested.extend_from_slice(&16u16.to_ne_bytes());
+        nested.extend_from_slice(&super::super::link_info_attributes::IFLA_INFO_DATA.to_ne_bytes());
+        nested.extend_from_slice(&[0u8; 4]);
+        assert_unparsable_link_info(&nested);
+    }
+
+    #[test]
+    fn link_info_rejects_empty_kind() {
+        // IFLA_INFO_KIND without even the trailing NUL
+        let mut nested = Vec::new();
+        nested.extend_from_slice(&4u16.to_ne_bytes());
+        nested.extend_from_slice(&super::super::link_info_attributes::IFLA_INFO_KIND.to_ne_bytes());
+        assert_unparsable_link_info(&nested);
     }
 
     #[test]
