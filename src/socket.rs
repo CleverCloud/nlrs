@@ -123,11 +123,15 @@ where
 
     /// get a response and return the number of read bytes
     ///
-    /// the request must be already sent
+    /// the request must be already sent.
+    /// messages whose sequence number is not the one of the request in the sender buffer,
+    /// such as replies to an earlier request, are dropped and reading goes on.
+    /// when the sender buffer holds no request header, no message is dropped
     pub fn receive(&mut self) -> Result<usize, std::io::Error> {
         // clearing receiving buffer
         self.rcv_buffer.seek(SeekFrom::Start(0))?;
 
+        let sequence_number = request_sequence_number(self.snd_buffer.get_ref().as_ref());
         let mut parsed = 0;
         let mut total_read_bytes = 0;
         let mut datagram = vec![0; crate::netlink::socket::NL_SOCKET_DUMP_SIZE];
@@ -144,6 +148,7 @@ where
                 &mut total_read_bytes,
                 &datagram[..read_bytes],
                 rcv_buffer,
+                sequence_number,
             )? {
                 return Ok(parsed);
             }
@@ -151,41 +156,56 @@ where
     }
 }
 
+/// sequence number of the request in a sender buffer, the one its replies carry
+fn request_sequence_number(snd_buffer: &[u8]) -> Option<u32> {
+    crate::netlink::msg::NlMsgHeader::read(&mut &snd_buffer[..])
+        .ok()
+        .map(|header| header.seq)
+}
+
 fn receive_step<Rcv: Write + AsRef<[u8]> + AsMut<[u8]>>(
     parsed: &mut usize,
     total_read_bytes: &mut usize,
     datagram: &[u8],
     rcv_buffer: &mut Rcv,
+    sequence_number: Option<u32>,
 ) -> Result<bool, std::io::Error> {
-    let buf = &mut rcv_buffer.as_mut()[*total_read_bytes..];
-    *total_read_bytes += datagram.len();
-
-    // if there is still leftover space in the rcv_buffer, we need to ovewrite it first
-    // if it is smaller than the datagram, we split it and write the chunks separately
-    if buf.is_empty() {
-        rcv_buffer.write_all(datagram)?;
-    } else if let Some((left, _)) = buf.split_at_mut_checked(datagram.len()) {
-        left.copy_from_slice(datagram);
-    } else {
-        let (left, right) = datagram.split_at(buf.len());
-        buf.copy_from_slice(left);
-        rcv_buffer.write_all(right)?;
-    }
-
-    let mut reader = &rcv_buffer.as_ref()[*parsed..*total_read_bytes];
+    let mut reader = datagram;
     while !reader.is_empty() {
+        let message = reader;
         let header = crate::netlink::msg::NlMsgHeader::read(&mut reader)?;
         let message_len = header.len as usize;
         if message_len < crate::netlink::msg::NlMsgHeader::SIZE || !message_len.is_multiple_of(4) {
             return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
         };
 
-        let payload_len = message_len - crate::netlink::msg::NlMsgHeader::SIZE;
-        if let Some((_, rest)) = reader.split_at_checked(payload_len) {
+        let message = if let Some((message, rest)) = message.split_at_checked(message_len) {
             reader = rest;
+            message
         } else {
             // should not happen (netlink messages cannot span multiple datagram)
             return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        };
+
+        // the kernel answers with the sequence number of the request: another one is a stale
+        // reply, for instance to a request abandoned after a timeout, and is dropped
+        if sequence_number.is_some_and(|seq| seq != header.seq) {
+            continue;
+        }
+
+        let buf = &mut rcv_buffer.as_mut()[*total_read_bytes..];
+        *total_read_bytes += message_len;
+
+        // if there is still leftover space in the rcv_buffer, we need to ovewrite it first
+        // if it is smaller than the message, we split it and write the chunks separately
+        if buf.is_empty() {
+            rcv_buffer.write_all(message)?;
+        } else if let Some((left, _)) = buf.split_at_mut_checked(message_len) {
+            left.copy_from_slice(message);
+        } else {
+            let (left, right) = message.split_at(buf.len());
+            buf.copy_from_slice(left);
+            rcv_buffer.write_all(right)?;
         }
 
         *parsed += message_len;
@@ -341,13 +361,18 @@ where
 
     /// get a response and return the number of read bytes
     ///
-    /// the request must be already sent
+    /// the request must be already sent.
+    /// messages whose sequence number is not the one of the request in the sender buffer,
+    /// such as replies to an earlier request, are dropped and reading goes on.
+    /// when the sender buffer holds no request header, no message is dropped
     pub async fn receive(&mut self) -> Result<usize, std::io::Error> {
         use std::io::{Seek, SeekFrom};
 
         // Clear receiving buffer
         self.socket.get_mut().rcv_buffer.seek(SeekFrom::Start(0))?;
 
+        let sequence_number =
+            request_sequence_number(self.socket.get_ref().snd_buffer.get_ref().as_ref());
         let mut parsed = 0;
         let mut total_read_bytes = 0;
         let mut datagram = vec![0; crate::netlink::socket::NL_SOCKET_DUMP_SIZE];
@@ -373,6 +398,7 @@ where
                 &mut total_read_bytes,
                 &datagram[..read_bytes],
                 rcv_buffer,
+                sequence_number,
             )? {
                 return Ok(parsed);
             }
