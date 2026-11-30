@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Link dumps parse `IFLA_MASTER` into `LinkAttribute::Master`, the index of the bridge or bond a link is enslaved to.
 - Link dumps parse `IFLA_LINKINFO` into `LinkAttribute::LinkInfo`, which carries the link kind (`IFLA_INFO_KIND`: `bridge`, `tun`, `veth`, ...) and the slave kind (`IFLA_INFO_SLAVE_KIND`).
 - `GetLinkMsgBuilder` gets one link by index or by name (`GetLinkInput`) with a single `RTM_GETLINK` request instead of a full dump.
+- `link::mtu::SetMtuMsgBuilder` sets the mtu of a link (`IFLA_MTU`), like `ip link set dev <iface> mtu <mtu>`.
 
 ### ✍️ Changed
 

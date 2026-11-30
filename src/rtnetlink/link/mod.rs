@@ -6,6 +6,7 @@ mod get;
 pub mod ipvlan;
 pub mod mac;
 pub mod master;
+pub mod mtu;
 mod state;
 pub mod veth;
 pub mod vlan;
