@@ -122,18 +122,31 @@ pub mod address_attributes {
 
 /// address flags, in `ifa_flags` (low 8 bits) and in the `IFA_FLAGS` attribute
 pub mod address_flags {
+    /// ipv4: secondary address of a subnet that already has a primary one
     pub const IFA_F_SECONDARY: u32 = 0x01;
+    /// ipv6: temporary address from privacy extensions, same bit as [`IFA_F_SECONDARY`]
     pub const IFA_F_TEMPORARY: u32 = IFA_F_SECONDARY;
+    /// no duplicate address detection
     pub const IFA_F_NODAD: u32 = 0x02;
+    /// ipv6 optimistic duplicate address detection (RFC 4429)
     pub const IFA_F_OPTIMISTIC: u32 = 0x04;
+    /// duplicate address detection failed
     pub const IFA_F_DADFAILED: u32 = 0x08;
+    /// mobile ipv6 home address
     pub const IFA_F_HOMEADDRESS: u32 = 0x10;
+    /// the preferred lifetime has expired
     pub const IFA_F_DEPRECATED: u32 = 0x20;
+    /// duplicate address detection has not completed yet
     pub const IFA_F_TENTATIVE: u32 = 0x40;
+    /// static address, without lifetime
     pub const IFA_F_PERMANENT: u32 = 0x80;
+    /// the kernel manages temporary addresses derived from this one
     pub const IFA_F_MANAGETEMPADDR: u32 = 0x100;
+    /// no prefix route is added for this address
     pub const IFA_F_NOPREFIXROUTE: u32 = 0x200;
+    /// join the multicast group of this multicast address
     pub const IFA_F_MCAUTOJOIN: u32 = 0x400;
+    /// ipv6 address with a stable privacy interface identifier (RFC 7217)
     pub const IFA_F_STABLE_PRIVACY: u32 = 0x800;
 }
 
@@ -431,7 +444,7 @@ impl<'a, Buffer: std::io::Write> AddAddressMsgBuilder<'a, Buffer> {
     ///
     /// # Safety
     ///
-    /// use only if network mask is a valid cidr mask
+    /// use only if network mask is a valid cidr mask, see [`Self::set_mask`] for the checked variant
     #[inline]
     pub unsafe fn set_mask_unchecked(&mut self, cidr_mask: u8) {
         self.if_addr_msg.ifa_prefixlen = cidr_mask;
@@ -532,7 +545,7 @@ impl<'a, Buffer: std::io::Write> DelAddressMsgBuilder<'a, Buffer> {
     ///
     /// # Safety
     ///
-    /// use only if network mask is a valid cidr mask
+    /// use only if network mask is a valid cidr mask, see [`Self::set_mask`] for the checked variant
     #[inline]
     pub unsafe fn set_mask_unchecked(&mut self, cidr_mask: u8) {
         self.if_addr_msg.ifa_prefixlen = cidr_mask;
