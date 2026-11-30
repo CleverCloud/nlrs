@@ -518,6 +518,18 @@ mod tests {
 
     #[test]
     fn dump_reads_link_kind() {
+        assert_dump_reads_link_kind(super::super::link_attributes::IFLA_LINKINFO);
+    }
+
+    #[test]
+    fn dump_reads_link_kind_flagged_nested() {
+        assert_dump_reads_link_kind(crate::netlink::attr::nl_nest(
+            super::super::link_attributes::IFLA_LINKINFO,
+        ));
+    }
+
+    /// `link_info_type` is `IFLA_LINKINFO`, with or without `NLA_F_NESTED`
+    fn assert_dump_reads_link_kind(link_info_type: u16) {
         use super::super::link_info_attributes::{
             IFLA_INFO_DATA, IFLA_INFO_KIND, IFLA_INFO_SLAVE_KIND,
         };
@@ -546,7 +558,7 @@ mod tests {
         .unwrap();
         NlAttribute {
             len: (NlAttribute::SIZE + nested.len()) as u16,
-            r#type: super::super::link_attributes::IFLA_LINKINFO,
+            r#type: link_info_type,
         }
         .write(&mut attributes)
         .unwrap();
