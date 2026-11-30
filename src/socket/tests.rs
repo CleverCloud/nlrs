@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT
+use super::*;
+use crate::netlink::msg::{
+    NlMsgHeader, NlMsgHeaderParseError,
+    flags::{NLM_F_MULTI, NLM_F_REQUEST},
+    types::{NLMSG_DONE, NLMSG_ERROR},
+    validate_ack,
+};
+use std::collections::VecDeque;
+
+const EPERM: i32 = 1;
+
+/// a file descriptor handing out one crafted datagram per read
+struct Datagrams(VecDeque<Vec<u8>>);
+
+impl Read for Datagrams {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let datagram = self
+            .0
+            .pop_front()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        buf[..datagram.len()].copy_from_slice(&datagram);
+        Ok(datagram.len())
+    }
+}
+
+impl Write for Datagrams {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn message(r#type: u16, flags: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut header = NlMsgHeader::new_with_seq_and_pid(seq, 0);
+    header.r#type = r#type;
+    header.flags = flags;
+    header.set_playload_length(payload.len());
+    header.write(&mut bytes).unwrap();
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+/// an NLMSG_ERROR reply, an acknowledgement when `error` is 0
+fn ack(seq: u32, error: i32) -> Vec<u8> {
+    let mut payload = (-error).to_le_bytes().to_vec();
+    payload.extend_from_slice(&message(0x10, NLM_F_REQUEST, seq, &[]));
+    message(NLMSG_ERROR, 0, seq, &payload)
+}
+
+/// a socket whose last request carries `request_seq` and whose descriptor yields `datagrams`
+fn socket(
+    sequence_number: u32,
+    request_seq: u32,
+    datagrams: Vec<Vec<u8>>,
+) -> NetlinkSocket<Vec<u8>, Vec<u8>, Datagrams> {
+    NetlinkSocket {
+        snd_buffer: std::io::Cursor::new(message(0x10, NLM_F_REQUEST, request_seq, &[])),
+        rcv_buffer: std::io::Cursor::new(Vec::new()),
+        socket: Datagrams(datagrams.into()),
+        sequence_number,
+    }
+}
+
+fn first_seq(socket: &NetlinkSocket<Vec<u8>, Vec<u8>, Datagrams>) -> u32 {
+    NlMsgHeader::read(&mut socket.rcv_buffer.get_ref().as_slice())
+        .unwrap()
+        .seq
+}
+
+#[test]
+fn receive_drops_a_stale_acknowledgement() {
+    let reply = ack(2, EPERM);
+    let mut socket = socket(2, 2, vec![ack(1, 0), reply.clone()]);
+
+    assert_eq!(socket.receive().unwrap(), reply.len());
+    assert!(matches!(
+        validate_ack(&mut socket),
+        Err(NlMsgHeaderParseError::Netlink(EPERM))
+    ));
+}
+
+#[test]
+fn receive_drops_a_stale_dump() {
+    let stale = [
+        message(0x10, NLM_F_MULTI, 1, &[0; 4]),
+        message(0x10, NLM_F_MULTI, 1, &[0; 4]),
+    ]
+    .concat();
+    let reply = [
+        message(0x10, NLM_F_MULTI, 2, &[0; 4]),
+        message(NLMSG_DONE, NLM_F_MULTI, 2, &[0; 4]),
+    ]
+    .concat();
+    let mut socket = socket(
+        2,
+        2,
+        vec![
+            stale,
+            message(NLMSG_DONE, NLM_F_MULTI, 1, &[0; 4]),
+            reply.clone(),
+        ],
+    );
+
+    assert_eq!(socket.receive().unwrap(), reply.len());
+    assert_eq!(first_seq(&socket), 2);
+    assert_eq!(
+        &socket.rcv_buffer.get_ref()[..reply.len()],
+        reply.as_slice()
+    );
+}
+
+#[test]
+fn receive_drops_a_stale_message_sharing_a_datagram() {
+    let reply = ack(2, EPERM);
+    let mut socket = socket(2, 2, vec![[ack(1, 0), reply.clone()].concat()]);
+
+    assert_eq!(socket.receive().unwrap(), reply.len());
+    assert!(matches!(
+        validate_ack(&mut socket),
+        Err(NlMsgHeaderParseError::Netlink(EPERM))
+    ));
+}
+
+/// a request built with a custom header does not use the socket's sequence counter
+#[test]
+fn receive_expects_the_sequence_number_of_the_sent_request() {
+    let reply = ack(7, EPERM);
+    let mut socket = socket(0, 7, vec![ack(0, 0), reply.clone()]);
+
+    assert_eq!(socket.receive().unwrap(), reply.len());
+    assert_eq!(first_seq(&socket), 7);
+}
+
+#[cfg(target_os = "linux")]
+mod kernel {
+    use super::*;
+    use crate::{
+        MessageBuilder,
+        netlink::socket::{NlSocket, NlSocketType, sockaddr_nl},
+        rtnetlink::link::{GetAllLinkMsgBuilder, SetUpLinkMsgBuilder},
+    };
+
+    const SOCK_NONBLOCK: i32 = 0o4000;
+
+    unsafe extern "C" {
+        fn sendto(
+            fd: i32,
+            buf: *const u8,
+            len: usize,
+            flags: i32,
+            addr: *const sockaddr_nl,
+            addr_len: u32,
+        ) -> isize;
+    }
+
+    /// a socket bound to a port the kernel picks, so tests running in parallel do not collide
+    fn autobound(bus: NlSocketType, flags: i32) -> NlSocket {
+        let mut socket = NlSocket::open_with_flags(bus, flags).unwrap();
+        socket.socket_address.pid = crate::netlink::socket::NL_SOCKET_AUTOPID;
+        socket.bind().unwrap();
+        socket
+    }
+
+    /// unicast `datagram` from `from` to the netlink port `to`
+    fn send_to(from: &NlSocket, to: u32, datagram: &[u8]) {
+        let address = sockaddr_nl {
+            pid: to,
+            ..from.socket_address
+        };
+        let sent = unsafe {
+            sendto(
+                from.fd,
+                datagram.as_ptr(),
+                datagram.len(),
+                0,
+                &address,
+                std::mem::size_of::<sockaddr_nl>() as u32,
+            )
+        };
+        assert_eq!(
+            sent,
+            datagram.len() as isize,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    #[test]
+    fn recv_drops_a_datagram_from_another_port() {
+        let receiver = autobound(NlSocketType::NETLINK_USERSOCK, SOCK_NONBLOCK);
+        let sender = NlSocket::open(NlSocketType::NETLINK_USERSOCK).unwrap();
+        send_to(&sender, receiver.socket_address.pid, &ack(1, 0));
+
+        let error = receiver.recv(&mut [0; 64]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn receive_skips_the_reply_to_an_earlier_request() {
+        let mut socket =
+            NetlinkSocket::vectored_from_socket(autobound(NlSocketType::NETLINK_ROUTE, 0));
+
+        // answered by an error: EPERM unprivileged, ENODEV otherwise
+        let (earlier, _): (SetUpLinkMsgBuilder<_>, _) =
+            socket.message_builder_and_sequence_id(i32::MAX);
+        RequestBuilder::send(earlier).unwrap();
+        let (request, seq): (GetAllLinkMsgBuilder<_>, _) =
+            socket.message_builder_and_sequence_id(());
+        RequestBuilder::send(request).unwrap();
+
+        socket.receive().unwrap();
+        let header = NlMsgHeader::read(&mut socket.rcv_buffer.get_ref().as_slice()).unwrap();
+        assert_eq!({ header.seq }, seq);
+        let links = GetAllLinkMsgBuilder::<Vec<u8>>::parse_response(&mut socket).unwrap();
+        assert!(!links.is_empty());
+    }
+
+    #[cfg(feature = "tokio-socket")]
+    #[test]
+    fn async_receive_skips_the_reply_to_an_earlier_request() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut socket = AsyncNetlinkSocket::new(NetlinkSocket::vectored_from_socket(
+                autobound(NlSocketType::NETLINK_ROUTE, SOCK_NONBLOCK),
+            ))
+            .unwrap();
+
+            let (earlier, _): (SetUpLinkMsgBuilder<_>, _) =
+                socket.message_builder_and_sequence_id(i32::MAX);
+            AsyncRequestBuilder::send(earlier).await.unwrap();
+            let (request, seq): (GetAllLinkMsgBuilder<_>, _) =
+                socket.message_builder_and_sequence_id(());
+            AsyncRequestBuilder::send(request).await.unwrap();
+
+            socket.receive().await.unwrap();
+            let header =
+                NlMsgHeader::read(&mut socket.socket.get_ref().rcv_buffer.get_ref().as_slice())
+                    .unwrap();
+            assert_eq!({ header.seq }, seq);
+            let links = GetAllLinkMsgBuilder::<Vec<u8>>::parse_response(&mut socket).unwrap();
+            assert!(!links.is_empty());
+        });
+    }
+
+    /// Another process may only unicast to a `NETLINK_ROUTE` socket with
+    /// `CAP_NET_ADMIN`, so this needs a disposable user and network namespace,
+    /// for instance:
+    ///
+    /// ```sh
+    /// unshare -rn cargo test --all-features receive_ignores_a_foreign_reply -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN to unicast between NETLINK_ROUTE sockets"]
+    fn receive_ignores_a_foreign_reply() {
+        let mut socket =
+            NetlinkSocket::vectored_from_socket(autobound(NlSocketType::NETLINK_ROUTE, 0));
+        let foreign = NlSocket::open(NlSocketType::NETLINK_ROUTE).unwrap();
+        let port = socket.socket.socket_address.pid;
+
+        let (request, seq): (GetAllLinkMsgBuilder<_>, _) =
+            socket.message_builder_and_sequence_id(());
+        // an empty answer carrying the right sequence number, sent before the kernel's one
+        send_to(&foreign, port, &ack(seq, 0));
+        let links = RequestBuilder::call(request).unwrap();
+        assert!(!links.is_empty());
+    }
+}
