@@ -15,6 +15,7 @@ pub enum GetLinkParseError {
     UnparsableInterfaceName,
     UnparsableMtu,
     UnparsableLink,
+    UnparsableMaster,
     UnparsableWeight,
     UnparsableOperState,
     UnparsableGroup,
@@ -96,6 +97,14 @@ pub fn read_link_attr(
             crate::ResponseError::ProtocolParse(GetLinkParseError::UnparsableLink),
         )
         .map(super::LinkAttribute::Link),
+
+        super::link_attributes::IFLA_MASTER => crate::netlink::attr::recover_read(
+            reader,
+            attribute.len as usize,
+            crate::netlink::attr::read_u32_attr,
+            crate::ResponseError::ProtocolParse(GetLinkParseError::UnparsableMaster),
+        )
+        .map(super::LinkAttribute::Master),
 
         super::link_attributes::IFLA_WEIGHT => crate::netlink::attr::recover_read(
             reader,
@@ -214,5 +223,78 @@ impl<'a, Buffer: std::io::Write> MessageBuilder<'a> for GetAllLinkMsgBuilder<'a,
                     })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netlink::attr::{write_string_attr, write_u32_attr};
+
+    /// one `RTM_NEWLINK` message of a dump, carrying the given attribute bytes
+    fn link_message(index: i32, attributes: &[u8]) -> Vec<u8> {
+        let mut header = NlMsgHeader::new_with_seq_and_pid(1, 0);
+        header.r#type = super::super::RTM_NEWLINK;
+        header.flags = crate::netlink::msg::flags::NLM_F_MULTI;
+        header.set_playload_length(super::super::IfInfoMsg::SIZE + attributes.len());
+
+        let mut bytes = Vec::new();
+        header.write(&mut bytes).unwrap();
+        super::super::IfInfoMsg::new(index)
+            .write(&mut bytes)
+            .unwrap();
+        bytes.extend_from_slice(attributes);
+        bytes
+    }
+
+    /// the `NLMSG_DONE` message ending a dump
+    fn done_message() -> Vec<u8> {
+        let mut header = NlMsgHeader::new_with_seq_and_pid(1, 0);
+        header.r#type = crate::netlink::msg::types::NLMSG_DONE;
+        header.flags = crate::netlink::msg::flags::NLM_F_MULTI;
+        header.set_playload_length(4);
+
+        let mut bytes = Vec::new();
+        header.write(&mut bytes).unwrap();
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes
+    }
+
+    fn parse_dump(bytes: &[u8]) -> Vec<LinkDetails> {
+        let mut reader = bytes;
+        <GetAllLinkMsgBuilder<'_, Vec<u8>> as MessageBuilder>::parse_response(&mut reader)
+            .expect("dump should parse")
+    }
+
+    #[test]
+    fn dump_reads_master_index() {
+        let mut attributes = Vec::new();
+        write_string_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_IFNAME,
+            "veth0",
+        )
+        .unwrap();
+        write_u32_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_MASTER,
+            7,
+        )
+        .unwrap();
+
+        let mut bytes = link_message(4, &attributes);
+        bytes.extend(done_message());
+
+        let links = parse_dump(&bytes);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].name, "veth0");
+        assert!(
+            links[0]
+                .attributes
+                .iter()
+                .any(|a| matches!(a, super::super::LinkAttribute::Master(7))),
+            "IFLA_MASTER not parsed: {:?}",
+            links[0].attributes
+        );
     }
 }
