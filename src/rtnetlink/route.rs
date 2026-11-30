@@ -1148,4 +1148,30 @@ mod tests {
             route.attributes
         );
     }
+
+    #[test]
+    fn route_reports_truncated_unknown_attribute() {
+        let mut attributes = Vec::new();
+        write_u32_attr(&mut attributes, route_attributes::RTA_OIF, 7).unwrap();
+        write_slice_attr(&mut attributes, 0x7ff0, &[0u8; 8]).unwrap();
+
+        let mut bytes = Vec::new();
+        RtMsg::new_with_family(super::super::IpFamily::AF_INET)
+            .write(&mut bytes)
+            .unwrap();
+        bytes.extend_from_slice(&attributes);
+        let len = bytes.len();
+        // the input ends 5 bytes into the 8 bytes payload the header announces
+        bytes.truncate(len - 5);
+
+        let result = read_route_msg(&mut bytes.as_slice(), len);
+        assert!(
+            matches!(
+                &result,
+                Err(crate::ResponseError::Io(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+            ),
+            "got {result:?}"
+        );
+    }
 }
