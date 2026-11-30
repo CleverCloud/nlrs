@@ -149,6 +149,8 @@ pub enum LinkAttribute {
     InterfaceName(String),
     Mtu(u32),
     Link(u32),
+    /// index of the master device (`IFLA_MASTER`), e.g. the bridge or bond the link is enslaved to
+    Master(u32),
     Other(u16),
     Weight(u32),
     OperationalState(u8),
