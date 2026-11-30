@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### ✍️ Changed
 
+- `LinkAttribute` (`Master`, `LinkInfo`), `GetLinkParseError` (`UnparsableMaster`, `UnparsableLinkInfo`, `NoLink`), `AddressAttribute` (`Flags`) and `GetAddressParseError` (`UnparsableFlags`) have new variants, so an exhaustive `match` on them needs a new arm. `IFLA_MASTER` and `IFLA_LINKINFO` used to be returned as `LinkAttribute::Other`, and `IFA_FLAGS` as `AddressAttribute::Other`.
 - `AddressDetails` and `RawAddressDetails` have new public fields (`flags`, `scope`), so code building them with a struct literal must set them.
 - `LinkAttribute::Other` and `AddressAttribute::Other` keep the payload of an attribute the crate does not model: they are now `Other(u16, Vec<u8>)` instead of `Other(u16)`, so a caller can read such an attribute itself. Patterns on `Other(t)` must become `Other(t, _)`.
 
