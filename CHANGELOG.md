@@ -40,6 +40,7 @@ Code that reads datagrams from non-kernel senders, such as `NETLINK_USERSOCK` pe
 - Reply parsing no longer underflows on lengths read from the wire. A message, family header or attribute shorter than its fixed part used to panic in debug builds and wrap to a huge length in release builds; it is now rejected with an `std::io::ErrorKind::InvalidData` error (`NlMsgHeaderParseError::Io`, `ResponseError::Io`, or the `NlAttributeIter` item), and the message or attribute iterator stops there.
 A string attribute with no payload is reported as unparsable, like any other attribute of the wrong size.
 - The reply iterator `NlMsgIter` no longer panics on an `NLMSG_NOOP` message: it skips the message and continues with the next one. A `NLMSG_NOOP` whose length is shorter than the netlink header is reported as an `InvalidData` I/O error.
+- `NlSocket` now closes descriptor 0 on `close()` and on drop. It used 0 as its "already closed" marker, so a socket opened in a process whose stdin was closed was never closed; the marker is now `-1`.
 
 ## 0.2.5 - 2026-11-25
 

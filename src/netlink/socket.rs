@@ -282,11 +282,11 @@ impl NlSocket {
 
     /// explicitly close the socket (automaticly done by when drop)
     pub fn close(mut self) {
-        if self.fd != 0 {
+        if self.fd >= 0 {
             unsafe {
                 close(self.fd);
             }
-            self.fd = 0;
+            self.fd = -1;
         }
     }
 }
@@ -319,11 +319,65 @@ impl Read for NlSocket {
 
 impl Drop for NlSocket {
     fn drop(&mut self) {
-        if self.fd != 0 {
+        if self.fd >= 0 {
             unsafe {
                 close(self.fd);
             }
-            self.fd = 0;
+            self.fd = -1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn fork() -> c_int;
+        fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+        fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+        fn _exit(status: c_int) -> !;
+    }
+
+    const F_GETFD: c_int = 1;
+
+    /// Forks, closes stdin in the child so that the next socket gets
+    /// descriptor 0, opens a netlink socket there, releases it with `release`
+    /// and returns the child's exit code: 0 when descriptor 0 was closed.
+    ///
+    /// The child only makes system calls, and closing its stdin leaves the
+    /// test harness and the other test threads untouched.
+    fn release_descriptor_zero_in_child(release: fn(NlSocket)) -> c_int {
+        match unsafe { fork() } {
+            -1 => panic!("fork: {}", std::io::Error::last_os_error()),
+            0 => unsafe {
+                close(0);
+                let code = match NlSocket::open(NlSocketType::NETLINK_ROUTE) {
+                    Err(_) => 10,
+                    Ok(socket) if socket.fd != 0 => 11,
+                    Ok(socket) => {
+                        release(socket);
+                        if fcntl(0, F_GETFD) >= 0 { 12 } else { 0 }
+                    }
+                };
+                _exit(code)
+            },
+            pid => {
+                let mut status = 0;
+                assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+                assert_eq!(status & 0x7f, 0, "child terminated by a signal");
+                (status >> 8) & 0xff
+            }
+        }
+    }
+
+    #[test]
+    fn drop_closes_descriptor_zero() {
+        assert_eq!(release_descriptor_zero_in_child(drop), 0);
+    }
+
+    #[test]
+    fn close_closes_descriptor_zero() {
+        assert_eq!(release_descriptor_zero_in_child(NlSocket::close), 0);
     }
 }
