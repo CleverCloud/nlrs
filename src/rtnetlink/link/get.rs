@@ -517,6 +517,30 @@ mod tests {
     }
 
     #[test]
+    fn link_info_rejects_non_utf8_kind() {
+        let mut nested = Vec::new();
+        nested.extend_from_slice(&8u16.to_ne_bytes());
+        nested.extend_from_slice(&super::super::link_info_attributes::IFLA_INFO_KIND.to_ne_bytes());
+        nested.extend_from_slice(&[0xff, 0xfe, 0xfd, 0]);
+        assert_unparsable_link_info(&nested);
+    }
+
+    #[test]
+    fn link_info_accepts_last_attribute_without_padding() {
+        // IFLA_INFO_KIND "a\0": 6 bytes, the 2 bytes of padding are left out
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&6u16.to_ne_bytes());
+        payload
+            .extend_from_slice(&super::super::link_info_attributes::IFLA_INFO_KIND.to_ne_bytes());
+        payload.extend_from_slice(b"a\0");
+
+        let mut reader = payload.as_slice();
+        let link_info = read_link_info(&mut reader, payload.len()).expect("link info");
+        assert_eq!(link_info.kind.as_deref(), Some("a"));
+        assert!(reader.is_empty());
+    }
+
+    #[test]
     fn dump_reads_link_kind() {
         assert_dump_reads_link_kind(super::super::link_attributes::IFLA_LINKINFO);
     }
