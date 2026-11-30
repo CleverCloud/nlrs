@@ -153,6 +153,58 @@ fn execution_preserves_exit_code_mappings() {
     ));
 }
 
+// The callback can exit with code 1 itself: the helper then wrote nothing and
+// the shared mapping still holds zeroes.
+#[test]
+fn execution_rejects_unwritten_callback_error() {
+    let child = spawn_child("exit 1");
+    let status = wait_for_child(child_pid(&child));
+    let shared = [0u8; NetnsInnerExecutionError::SIZE];
+    let result = unsafe { execution_result(status, shared.as_ptr()) };
+    assert!(
+        matches!(&result, Err(NetnsEnterError::ReadingErrorFailed(error))
+        if error.kind() == io::ErrorKind::InvalidData),
+        "got {result:?}"
+    );
+}
+
+#[test]
+fn execution_rejects_out_of_range_discriminant() {
+    let child = spawn_child("exit 1");
+    let status = wait_for_child(child_pid(&child));
+    let mut shared = [0u8; NetnsInnerExecutionError::SIZE];
+    shared[..4].copy_from_slice(&11u32.to_ne_bytes());
+    let result = unsafe { execution_result(status, shared.as_ptr()) };
+    assert!(
+        matches!(&result, Err(NetnsEnterError::ReadingErrorFailed(error))
+        if error.kind() == io::ErrorKind::InvalidData),
+        "got {result:?}"
+    );
+}
+
+#[test]
+fn execution_reads_error_written_by_helper() {
+    let child = spawn_child("exit 1");
+    let status = wait_for_child(child_pid(&child));
+    let mut shared = vec![0u8; NetnsInnerExecutionError::SIZE];
+    let inner_error: NetnsInnerExecutionError = NetnsExecutionError::<()>::ResponseError(
+        crate::ResponseError::Io(io::Error::new(io::ErrorKind::TimedOut, "no reply")),
+    )
+    .into();
+    unsafe {
+        shared
+            .as_mut_ptr()
+            .cast::<NetnsInnerExecutionError>()
+            .write_unaligned(inner_error)
+    };
+    let result = unsafe { execution_result(status, shared.as_ptr()) };
+    assert!(
+        matches!(&result, Ok(Err(NetnsExecutionError::ResponseError(crate::ResponseError::Io(error))))
+        if error.kind() == io::ErrorKind::TimedOut && error.to_string() == "no reply"),
+        "got {result:?}"
+    );
+}
+
 #[cfg(feature = "tokio-netns")]
 #[test]
 fn async_wait_rechecks_child_after_ready_notification() {
@@ -331,4 +383,44 @@ fn execution_closes_inherited_descriptors() {
         matches!(result, Err(NetnsEnterError::ReadingErrorFailed(_))),
         "got {result:?}"
     );
+}
+
+fn exit_without_reporting(_: ()) -> Result<(), NetnsExecutionError<()>> {
+    unsafe { _exit(1) }
+}
+
+/// Runs inside the `nlrs-exit` namespace. Needs a disposable user and mount
+/// namespace, for instance:
+///
+/// ```sh
+/// unshare -rnm --propagation private sh -c 'mount -t tmpfs none /run &&
+///   mkdir /run/netns && ip netns add nlrs-exit &&
+///   cargo test --all-features execution_rejects_callback_exiting_with_one -- --ignored'
+/// ```
+#[test]
+#[ignore = "needs the nlrs-exit network namespace"]
+fn execution_rejects_callback_exiting_with_one() {
+    let result = execute_into_netns("nlrs-exit", exit_without_reporting, ());
+    assert!(
+        matches!(&result, Err(NetnsEnterError::ReadingErrorFailed(error))
+        if error.kind() == io::ErrorKind::InvalidData),
+        "got {result:?}"
+    );
+    #[cfg(feature = "tokio-netns")]
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .expect("build Tokio runtime");
+        let result = runtime.block_on(async_execute_into_netns(
+            "nlrs-exit",
+            exit_without_reporting,
+            (),
+        ));
+        assert!(
+            matches!(&result, Err(NetnsEnterError::ReadingErrorFailed(error))
+            if error.kind() == io::ErrorKind::InvalidData),
+            "got {result:?}"
+        );
+    }
 }

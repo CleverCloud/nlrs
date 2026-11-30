@@ -12,6 +12,9 @@ pub struct GeNlMsgHeader {
     reserved: u16,
 }
 
+// SAFETY: #[repr(C, packed)] with integer fields only, so every byte pattern is valid.
+unsafe impl crate::netlink::utils::AnyBitPattern for GeNlMsgHeader {}
+
 impl GeNlMsgHeader {
     /// size of a [`GeNlMsgHeader`] in bytes
     pub const SIZE: usize = core::mem::size_of::<GeNlMsgHeader>();

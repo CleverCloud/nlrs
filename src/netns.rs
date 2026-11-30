@@ -517,9 +517,12 @@ impl From<NetnsInnerIoError> for std::io::Error {
 }
 
 /// safe (size is knew at compile time) struct to transport a [`NetnsExecutionError`] between processes.
-#[repr(C)]
+///
+/// The discriminant is the leading `u32`. It starts at 1, so a zero-filled
+/// shared region, which the helper never wrote, is not a valid value.
+#[repr(C, u32)]
 pub enum NetnsInnerExecutionError {
-    NlSocketErrorSocket(NetnsInnerIoError),
+    NlSocketErrorSocket(NetnsInnerIoError) = INNER_EXECUTION_ERROR_FIRST_TAG,
     NlSocketErrorBind(NetnsInnerIoError),
     NlSocketErrorGetsockname(NetnsInnerIoError),
     NlSocketErrorGetsocknameAddrLen(usize),
@@ -528,8 +531,13 @@ pub enum NetnsInnerExecutionError {
     ResponseErrorIo(NetnsInnerIoError),
     ResponseErrorHeaderParseIo(NetnsInnerIoError),
     ResponseErrorHeaderParseNetlink(i32),
-    ResponseErrorHeaderParseDataLoss,
+    ResponseErrorHeaderParseDataLoss = INNER_EXECUTION_ERROR_LAST_TAG,
 }
+
+// Bounds of the `NetnsInnerExecutionError` discriminant. A variant added
+// between them collides with the last one and fails to compile.
+const INNER_EXECUTION_ERROR_FIRST_TAG: u32 = 1;
+const INNER_EXECUTION_ERROR_LAST_TAG: u32 = 10;
 
 impl NetnsInnerExecutionError {
     /// size of a [`NetnsInnerExecutionError`] in bytes
@@ -671,7 +679,9 @@ impl core::fmt::Display for NetnsEnterError {
 
 impl core::error::Error for NetnsEnterError {}
 
-// When the helper exits with code 1, shared must point to its callback error.
+// When the helper exits with code 1, shared must point to
+// `NetnsInnerExecutionError::SIZE` initialised bytes: the error the helper
+// wrote, or the zeroes of the mapping when the callback exited by itself.
 unsafe fn execution_result(
     status: io::Result<i32>,
     shared: *const u8,
@@ -679,11 +689,20 @@ unsafe fn execution_result(
     match status.map_err(NetnsEnterError::ReadingErrorFailed)? {
         0 => Ok(Ok(())),
         1 => {
-            let mut reader =
-                unsafe { core::slice::from_raw_parts(shared, NetnsInnerExecutionError::SIZE) };
-            let inner_error: NetnsInnerExecutionError =
-                crate::netlink::utils::transpose_read(&mut reader)
-                    .map_err(NetnsEnterError::ReadingErrorFailed)?;
+            // SAFETY: the caller guarantees SIZE initialised bytes, and SIZE
+            // covers the leading u32 discriminant.
+            let tag = unsafe { shared.cast::<u32>().read_unaligned() };
+            if !(INNER_EXECUTION_ERROR_FIRST_TAG..=INNER_EXECUTION_ERROR_LAST_TAG).contains(&tag) {
+                return Err(NetnsEnterError::ReadingErrorFailed(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "network namespace helper exited with code 1 without a valid error (discriminant {tag})"
+                    ),
+                )));
+            }
+            // SAFETY: only the helper stores a nonzero discriminant, by writing
+            // a whole NetnsInnerExecutionError of this binary before exiting.
+            let inner_error = unsafe { shared.cast::<NetnsInnerExecutionError>().read_unaligned() };
 
             Ok(Err(inner_error.into()))
         }
@@ -845,13 +864,9 @@ fn execute_into_netns_keeping<I, P>(
                 }
                 Err(error) => {
                     let inner_error: NetnsInnerExecutionError = error.into();
-                    _ = crate::netlink::utils::transpose_write(
-                        &inner_error,
-                        &mut core::slice::from_raw_parts_mut(
-                            shared,
-                            NetnsInnerExecutionError::SIZE,
-                        ),
-                    );
+                    shared
+                        .cast::<NetnsInnerExecutionError>()
+                        .write_unaligned(inner_error);
                     std::process::exit(1);
                 }
             }
@@ -948,13 +963,9 @@ async fn async_execute_into_netns_keeping<I, P>(
                 }
                 Err(error) => {
                     let inner_error: NetnsInnerExecutionError = error.into();
-                    _ = crate::netlink::utils::transpose_write(
-                        &inner_error,
-                        &mut core::slice::from_raw_parts_mut(
-                            shared,
-                            NetnsInnerExecutionError::SIZE,
-                        ),
-                    );
+                    shared
+                        .cast::<NetnsInnerExecutionError>()
+                        .write_unaligned(inner_error);
                     std::process::exit(1);
                 }
             }

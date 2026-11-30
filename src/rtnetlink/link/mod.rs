@@ -30,6 +30,9 @@ pub struct IfInfoMsg {
     ifi_change: u32,
 }
 
+// SAFETY: #[repr(C, packed)] with integer fields only, so every byte pattern is valid.
+unsafe impl crate::netlink::utils::AnyBitPattern for IfInfoMsg {}
+
 impl IfInfoMsg {
     /// size of a [`IfInfoMsg`] in bytes
     pub const SIZE: usize = std::mem::size_of::<IfInfoMsg>();
