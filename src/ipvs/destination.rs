@@ -325,7 +325,9 @@ pub fn read_get_destination_msg(
     len: usize,
 ) -> Result<Vec<DestinationAttribute>, crate::ResponseError<GetDestinationParseError>> {
     crate::genetlink::msg::skip_generic_netlink_header(reader)?;
-    let remaining_bytes = len - crate::genetlink::msg::GeNlMsgHeader::SIZE;
+    let remaining_bytes = len
+        .checked_sub(crate::genetlink::msg::GeNlMsgHeader::SIZE)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
 
     crate::netlink::attr::NlAttributeIter::new(
         reader,

@@ -159,7 +159,9 @@ pub fn read_family_resolution(
     len: usize,
 ) -> Result<Vec<GeNetlinkAttribute>, crate::ResponseError<ResolveFamilyIdParseError>> {
     skip_generic_netlink_header(reader)?;
-    let remaining_bytes = len - GeNlMsgHeader::SIZE;
+    let remaining_bytes = len
+        .checked_sub(GeNlMsgHeader::SIZE)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
 
     crate::netlink::attr::NlAttributeIter::new(reader, read_family_resolution_attr, remaining_bytes)
         .map(|e| e.map_err(Into::into).and_then(core::convert::identity))

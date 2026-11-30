@@ -85,7 +85,9 @@ pub fn read_get_info_response(
     len: usize,
 ) -> Result<Vec<GetInfoAttribute>, crate::ResponseError<GetInfoParseError>> {
     crate::genetlink::msg::skip_generic_netlink_header(reader)?;
-    let remaining_bytes = len - crate::genetlink::msg::GeNlMsgHeader::SIZE;
+    let remaining_bytes = len
+        .checked_sub(crate::genetlink::msg::GeNlMsgHeader::SIZE)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
 
     crate::netlink::attr::NlAttributeIter::new(reader, read_get_info_attr, remaining_bytes)
         .map(|e| e.map_err(Into::into).and_then(core::convert::identity))

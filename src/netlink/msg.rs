@@ -176,14 +176,27 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
             Err(err) => return Some(Err(err)),
         };
         match header.parse_type() {
-            Err(_) => Some(Ok((self.payload_parser)(
-                self.reader,
-                header.len as usize - NlMsgHeader::SIZE,
-            ))),
+            Err(_) => {
+                let Some(payload_len) = (header.len as usize).checked_sub(NlMsgHeader::SIZE) else {
+                    self.has_parsed_error = true;
+                    return Some(Err(NlMsgHeaderParseError::Io(std::io::Error::from(
+                        std::io::ErrorKind::InvalidData,
+                    ))));
+                };
+                Some(Ok((self.payload_parser)(self.reader, payload_len)))
+            }
             Ok(NlMsgHeaderType::NlmsgDone) => None,
             Ok(NlMsgHeaderType::NlmsgOverrun) => Some(Err(NlMsgHeaderParseError::DataLoss)),
             Ok(NlMsgHeaderType::NlmsgError) => {
-                let remaining_bytes = header.len as usize - NlMsgHeader::SIZE;
+                // payload is a 4 bytes error code followed by the bytes skipped below
+                let Some(remaining_bytes) =
+                    (header.len as usize).checked_sub(NlMsgHeader::SIZE + 4)
+                else {
+                    self.has_parsed_error = true;
+                    return Some(Err(NlMsgHeaderParseError::Io(std::io::Error::from(
+                        std::io::ErrorKind::InvalidData,
+                    ))));
+                };
 
                 let mut err = [0u8; 4];
                 if let Err(err) = self
@@ -195,7 +208,7 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
                 }
                 let err = i32::from_le_bytes(err);
 
-                if let Err(err) = super::utils::skip_n_bytes(self.reader, remaining_bytes - 4)
+                if let Err(err) = super::utils::skip_n_bytes(self.reader, remaining_bytes)
                     .map_err(NlMsgHeaderParseError::Io)
                 {
                     return Some(Err(err));

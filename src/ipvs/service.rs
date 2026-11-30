@@ -197,7 +197,9 @@ pub fn read_get_service_msg(
     len: usize,
 ) -> Result<Vec<ServiceAttribute>, crate::ResponseError<GetServiceParseError>> {
     crate::genetlink::msg::skip_generic_netlink_header(reader)?;
-    let remaining_bytes = len - crate::genetlink::msg::GeNlMsgHeader::SIZE;
+    let remaining_bytes = len
+        .checked_sub(crate::genetlink::msg::GeNlMsgHeader::SIZE)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
 
     crate::netlink::attr::NlAttributeIter::new(reader, read_get_service_cmd_attr, remaining_bytes)
         .map(|e| e.map_err(Into::into).and_then(core::convert::identity))
