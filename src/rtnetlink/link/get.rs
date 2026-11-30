@@ -758,6 +758,32 @@ mod tests {
     }
 
     #[test]
+    fn dump_reports_truncated_unknown_attribute() {
+        let mut attributes = Vec::new();
+        write_string_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_IFNAME,
+            "tap0",
+        )
+        .unwrap();
+        crate::netlink::attr::write_slice_attr(&mut attributes, 0x7ff0, &[0u8; 8]).unwrap();
+
+        // the stream ends 4 bytes into the 8 bytes payload the headers announce
+        let mut bytes = link_message(9, &attributes);
+        bytes.truncate(bytes.len() - 4);
+
+        let result = try_parse_dump(&bytes);
+        assert!(
+            matches!(
+                &result,
+                Err(crate::ResponseError::Io(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+            ),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
     fn dump_reads_master_index() {
         let mut attributes = Vec::new();
         write_string_attr(
