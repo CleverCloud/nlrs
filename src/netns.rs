@@ -534,10 +534,56 @@ pub enum NetnsInnerExecutionError {
     ResponseErrorHeaderParseDataLoss = INNER_EXECUTION_ERROR_LAST_TAG,
 }
 
-// Bounds of the `NetnsInnerExecutionError` discriminant. A variant added
-// between them collides with the last one and fails to compile.
+// Bounds of the `NetnsInnerExecutionError` discriminant, which
+// `execution_result` checks before reading the shared bytes as that type. A
+// variant inserted before the last one collides with it, and a variant
+// appended after it fails `inner_execution_error_tag`; both fail to compile.
+// Insert a new variant before the last one and raise the last bound.
 const INNER_EXECUTION_ERROR_FIRST_TAG: u32 = 1;
 const INNER_EXECUTION_ERROR_LAST_TAG: u32 = 10;
+
+const fn bounded_tag(error: &NetnsInnerExecutionError) -> u32 {
+    // SAFETY: `#[repr(C, u32)]` stores the discriminant in the leading u32.
+    let tag = unsafe { *(error as *const NetnsInnerExecutionError).cast::<u32>() };
+    assert!(
+        INNER_EXECUTION_ERROR_FIRST_TAG <= tag && tag <= INNER_EXECUTION_ERROR_LAST_TAG,
+        "NetnsInnerExecutionError discriminant outside its bounds"
+    );
+    tag
+}
+
+// No wildcard: a new variant fails to compile here until it has an arm, and
+// each arm checks, at compile time, the discriminant of a value of its own
+// variant against the bounds.
+const fn inner_execution_error_tag(error: &NetnsInnerExecutionError) -> u32 {
+    use NetnsInnerExecutionError as E;
+    const IO: NetnsInnerIoError = NetnsInnerIoError::RawOsError(0);
+    match error {
+        E::NlSocketErrorSocket(_) => const { bounded_tag(&E::NlSocketErrorSocket(IO)) },
+        E::NlSocketErrorBind(_) => const { bounded_tag(&E::NlSocketErrorBind(IO)) },
+        E::NlSocketErrorGetsockname(_) => const { bounded_tag(&E::NlSocketErrorGetsockname(IO)) },
+        E::NlSocketErrorGetsocknameAddrLen(_) => {
+            const { bounded_tag(&E::NlSocketErrorGetsocknameAddrLen(0)) }
+        }
+        E::NlSocketErrorGetsocknameAddrFamily(_) => {
+            const { bounded_tag(&E::NlSocketErrorGetsocknameAddrFamily(0)) }
+        }
+        E::ResponseErrorProtocolParse => const { bounded_tag(&E::ResponseErrorProtocolParse) },
+        E::ResponseErrorIo(_) => const { bounded_tag(&E::ResponseErrorIo(IO)) },
+        E::ResponseErrorHeaderParseIo(_) => {
+            const { bounded_tag(&E::ResponseErrorHeaderParseIo(IO)) }
+        }
+        E::ResponseErrorHeaderParseNetlink(_) => {
+            const { bounded_tag(&E::ResponseErrorHeaderParseNetlink(0)) }
+        }
+        E::ResponseErrorHeaderParseDataLoss => {
+            const { bounded_tag(&E::ResponseErrorHeaderParseDataLoss) }
+        }
+    }
+}
+
+// Evaluating the function at compile time evaluates every arm's const block.
+const _: u32 = inner_execution_error_tag(&NetnsInnerExecutionError::ResponseErrorProtocolParse);
 
 impl NetnsInnerExecutionError {
     /// size of a [`NetnsInnerExecutionError`] in bytes
