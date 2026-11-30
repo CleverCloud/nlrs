@@ -411,3 +411,6 @@ where
         T::parse_response(socket)
     }
 }
+
+#[cfg(test)]
+mod tests;
