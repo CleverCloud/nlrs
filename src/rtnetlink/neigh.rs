@@ -45,6 +45,9 @@ pub struct NdMsg {
     pub r#type: u8,
 }
 
+// SAFETY: #[repr(C, packed)] with integer fields only, so every byte pattern is valid.
+unsafe impl crate::netlink::utils::AnyBitPattern for NdMsg {}
+
 impl NdMsg {
     /// size of a [`NdMsg`] in bytes
     pub const SIZE: usize = std::mem::size_of::<NdMsg>();
@@ -139,6 +142,9 @@ pub struct NeighbourCacheInfo {
     pub updated: u32,
     pub refcnt: u32,
 }
+
+// SAFETY: #[repr(C, packed)] with integer fields only, so every byte pattern is valid.
+unsafe impl crate::netlink::utils::AnyBitPattern for NeighbourCacheInfo {}
 
 pub fn read_neighbour_cache_info(
     reader: &mut impl std::io::Read,

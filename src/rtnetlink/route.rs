@@ -44,6 +44,9 @@ pub struct RtMsg {
     pub rtm_flags: u32,
 }
 
+// SAFETY: #[repr(C, packed)] with integer fields only, so every byte pattern is valid.
+unsafe impl crate::netlink::utils::AnyBitPattern for RtMsg {}
+
 impl RtMsg {
     /// size of a [`RtMsg`] in bytes
     pub const SIZE: usize = std::mem::size_of::<RtMsg>();
@@ -129,6 +132,7 @@ impl Default for RtMsg {
 }
 
 #[derive(Debug)]
+#[repr(C)]
 pub struct RtaCacheInfo {
     pub rta_clntref: u32,
     pub rta_lastuse: u32,
@@ -139,6 +143,9 @@ pub struct RtaCacheInfo {
     pub rta_ts: u32,
     pub rta_tsage: u32,
 }
+
+// SAFETY: #[repr(C)] with integer fields only, so every byte pattern is valid.
+unsafe impl crate::netlink::utils::AnyBitPattern for RtaCacheInfo {}
 
 impl RtaCacheInfo {
     #[inline]

@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### ✨ Added
+
+- `netlink::utils::AnyBitPattern`, an unsafe marker trait for types for which every byte pattern of their size is a valid value. It is implemented for the integer types, arrays of them, and the crate's message headers and attribute structures.
+
+### ✍️ Changed
+
+- `netlink::utils::transpose_read` now requires `T: AnyBitPattern` instead of `T: Sized`, so it no longer builds a `bool`, an enum or any other type with invalid byte patterns from arbitrary bytes. A downstream type read through it needs an `unsafe impl AnyBitPattern`.
+- `NetnsInnerExecutionError` is now `#[repr(C, u32)]` and its discriminants start at 1.
+
+### ⛑️ Fixed
+
+- `transpose_read` no longer creates an uninitialised value nor hands uninitialised bytes to the reader, both undefined behaviour.
+- `RtaCacheInfo` is now `#[repr(C)]`, so the kernel's `struct rta_cacheinfo` fields land in the matching Rust fields.
+- A network namespace callback that exits with code 1 without reporting an error now fails with `NetnsEnterError::ReadingErrorFailed` (`InvalidData`) instead of a made-up socket error. The callback error is no longer rebuilt from unchecked bytes, and the helper no longer copies the error's padding bytes.
+
 ## 0.2.5 - 2026-11-25
 
 ### ✨ Added

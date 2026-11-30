@@ -7,6 +7,9 @@ pub struct NlAttribute {
     pub r#type: u16,
 }
 
+// SAFETY: #[repr(C, packed)] with integer fields only, so every byte pattern is valid.
+unsafe impl super::utils::AnyBitPattern for NlAttribute {}
+
 impl NlAttribute {
     /// size of a [`NlAttribute`] in bytes
     pub const SIZE: usize = std::mem::size_of::<NlAttribute>();

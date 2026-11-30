@@ -31,6 +31,9 @@ pub struct NlMsgHeader {
     pub pid: u32,
 }
 
+// SAFETY: #[repr(C, packed)] with integer fields only, so every byte pattern is valid.
+unsafe impl super::utils::AnyBitPattern for NlMsgHeader {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum NlMsgHeaderType {

@@ -395,6 +395,10 @@ struct SockaddrIn {
     pub sin_zero: [u8; 8],
 }
 
+// SAFETY: #[repr(C, packed)] with integer and byte array fields only, so every
+// byte pattern is valid.
+unsafe impl crate::netlink::utils::AnyBitPattern for SockaddrIn {}
+
 #[repr(C, packed)]
 #[doc(hidden)]
 struct SockaddrIn6 {
@@ -404,6 +408,10 @@ struct SockaddrIn6 {
     pub sin6_addr: [u8; 16],
     pub sin6_scope_id: u32,
 }
+
+// SAFETY: #[repr(C, packed)] with integer and byte array fields only, so every
+// byte pattern is valid.
+unsafe impl crate::netlink::utils::AnyBitPattern for SockaddrIn6 {}
 
 fn write_socket_address_attr(
     writter: &mut impl std::io::Write,

@@ -74,6 +74,9 @@ pub struct IfAddrMsg {
     pub ifa_index: u32,
 }
 
+// SAFETY: #[repr(C, packed)] with integer fields only, so every byte pattern is valid.
+unsafe impl crate::netlink::utils::AnyBitPattern for IfAddrMsg {}
+
 impl IfAddrMsg {
     /// size of a [`IfAddrMsg`] in bytes
     pub const SIZE: usize = std::mem::size_of::<IfAddrMsg>();
