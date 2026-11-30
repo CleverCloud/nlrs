@@ -177,6 +177,9 @@ impl NlSocket {
     ///
     /// the descriptor is closed on `exec`, so spawned programs do not inherit it.
     /// use [`NlSocket::open_with_flags`] with `0` to get an inheritable descriptor.
+    ///
+    /// The port id defaults to the process id, so a second socket of the same protocol
+    /// in this process fails to bind: use [`NlSocket::bind_autopid`] to let the kernel assign one.
     pub fn open(bus: NlSocketType) -> Result<NlSocket, NlSocketError> {
         Self::open_with_flags(bus, SOCK_CLOEXEC)
     }
@@ -229,6 +232,20 @@ impl NlSocket {
         } else {
             Ok(())
         }
+    }
+
+    /// bind the socket with a port id assigned by the kernel
+    ///
+    /// The port id is set to [`NL_SOCKET_AUTOPID`] before binding, and the id the kernel
+    /// assigned is read back into `socket_address`. Unlike the process id [`NlSocket::open`]
+    /// sets, it is unique among the bound sockets of the protocol, so several sockets of the
+    /// same protocol can be bound in one process.
+    ///
+    /// The kernel tries the process id first, so a socket bound later with the default
+    /// port id of [`NlSocket::open`] fails if this one received it.
+    pub fn bind_autopid(&mut self) -> Result<(), NlSocketError> {
+        self.socket_address.pid = NL_SOCKET_AUTOPID;
+        self.bind()
     }
 
     /// open and bind a netlink socket
@@ -443,5 +460,18 @@ mod tests {
             !has_cloexec(&socket),
             "open_with_flags(bus, 0) must leave FD_CLOEXEC clear"
         );
+    }
+
+    #[test]
+    fn bind_autopid_binds_two_sockets_of_one_protocol() {
+        let mut first = NlSocket::open(NlSocketType::NETLINK_ROUTE).expect("open first socket");
+        let mut second = NlSocket::open(NlSocketType::NETLINK_ROUTE).expect("open second socket");
+
+        first.bind_autopid().expect("bind first socket");
+        second.bind_autopid().expect("bind second socket");
+
+        assert_ne!(first.socket_address.pid, 0);
+        assert_ne!(second.socket_address.pid, 0);
+        assert_ne!(first.socket_address.pid, second.socket_address.pid);
     }
 }
