@@ -469,3 +469,180 @@ fn execution_reads_dump_interrupted_written_by_helper() {
         "got {result:?}"
     );
 }
+
+fn netlink_error(ext_ack: crate::netlink::msg::NlExtAck) -> NetnsExecutionError<()> {
+    NetnsExecutionError::ResponseError(crate::ResponseError::HeaderParse(
+        crate::netlink::msg::NlMsgHeaderParseError::Netlink(95, ext_ack),
+    ))
+}
+
+fn transported_ext_ack(error: NetnsExecutionError<()>) -> crate::netlink::msg::NlExtAck {
+    let inner: NetnsInnerExecutionError = error.into();
+    match NetnsExecutionError::<()>::from(inner) {
+        NetnsExecutionError::ResponseError(crate::ResponseError::HeaderParse(
+            crate::netlink::msg::NlMsgHeaderParseError::Netlink(95, ext_ack),
+        )) => ext_ack,
+        other => panic!("expected the netlink error back, got {other:?}"),
+    }
+}
+
+#[test]
+fn netlink_error_carries_its_extended_ack_across_the_transport() {
+    let ext_ack = crate::netlink::msg::NlExtAck {
+        message: Some("Unknown device type".to_string()),
+        offset: Some(36),
+    };
+    assert_eq!(transported_ext_ack(netlink_error(ext_ack.clone())), ext_ack);
+}
+
+#[test]
+fn netlink_error_keeps_absent_and_empty_fields_apart() {
+    let none = crate::netlink::msg::NlExtAck::default();
+    assert_eq!(transported_ext_ack(netlink_error(none.clone())), none);
+
+    let empty = crate::netlink::msg::NlExtAck {
+        message: Some(String::new()),
+        offset: Some(0),
+    };
+    assert_eq!(transported_ext_ack(netlink_error(empty.clone())), empty);
+}
+
+#[test]
+fn netlink_error_message_is_cut_on_a_character_boundary() {
+    // "a" then two-byte characters: every character starts at an odd byte, so
+    // the even buffer size falls in the middle of one, which is left out
+    let message = "é".repeat(NetnsInnerNetlinkError::MESSAGE_BUFFER_SIZE / 2 + 1);
+    let mut message = format!("a{message}");
+    let ext_ack = crate::netlink::msg::NlExtAck {
+        message: Some(message.clone()),
+        offset: None,
+    };
+    let received = transported_ext_ack(netlink_error(ext_ack))
+        .message
+        .expect("the message is transported");
+    message.truncate(NetnsInnerNetlinkError::MESSAGE_BUFFER_SIZE - 1);
+    assert_eq!(received, message);
+}
+
+#[test]
+fn netlink_error_is_read_back_from_the_shared_bytes() {
+    let ext_ack = crate::netlink::msg::NlExtAck {
+        message: Some("Unknown device type".to_string()),
+        offset: Some(36),
+    };
+    let inner: NetnsInnerExecutionError = netlink_error(ext_ack.clone()).into();
+    let mut shared = vec![0u8; NetnsInnerExecutionError::SIZE];
+    // as the helper does: the padding of the enum is never read as bytes
+    unsafe {
+        shared
+            .as_mut_ptr()
+            .cast::<NetnsInnerExecutionError>()
+            .write_unaligned(inner)
+    };
+
+    let child = spawn_child("exit 1");
+    let status = wait_for_child(child_pid(&child));
+    match unsafe { execution_result(status, shared.as_ptr()) } {
+        Ok(Err(NetnsExecutionError::ResponseError(crate::ResponseError::HeaderParse(
+            crate::netlink::msg::NlMsgHeaderParseError::Netlink(95, received),
+        )))) => assert_eq!(received, ext_ack),
+        other => panic!("expected the netlink error back, got {other:?}"),
+    }
+}
+
+/// the message read back through `execution_result` from an error whose
+/// `message_len`, written by another process, is past the buffer
+fn message_read_with_length_past_the_buffer(message: &[u8], message_len: u32) -> String {
+    let mut error = NetnsInnerNetlinkError::new(95);
+    error.present = NetnsInnerNetlinkError::HAS_MESSAGE;
+    error.message[..message.len()].copy_from_slice(message);
+    error.message_len = message_len;
+    let mut shared = vec![0u8; NetnsInnerExecutionError::SIZE];
+    unsafe {
+        shared
+            .as_mut_ptr()
+            .cast::<NetnsInnerExecutionError>()
+            .write_unaligned(NetnsInnerExecutionError::ResponseErrorHeaderParseNetlink(
+                error,
+            ))
+    };
+
+    let child = spawn_child("exit 1");
+    let status = wait_for_child(child_pid(&child));
+    match unsafe { execution_result(status, shared.as_ptr()) } {
+        Ok(Err(NetnsExecutionError::ResponseError(crate::ResponseError::HeaderParse(
+            crate::netlink::msg::NlMsgHeaderParseError::Netlink(95, received),
+        )))) => {
+            assert_eq!(received.offset, None);
+            received.message.expect("the message is flagged present")
+        }
+        other => panic!("expected the netlink error back, got {other:?}"),
+    }
+}
+
+#[test]
+fn netlink_error_message_length_past_the_buffer_falls_back_to_the_written_bytes() {
+    let past = NetnsInnerNetlinkError::MESSAGE_BUFFER_SIZE as u32 + 1;
+    for message_len in [past, u32::MAX] {
+        // the bytes before the zeroes left by the writer, not the zeroes
+        assert_eq!(
+            message_read_with_length_past_the_buffer(b"Unknown device type", message_len),
+            "Unknown device type"
+        );
+        // a full buffer has no zero: all of it
+        let full = [b'x'; NetnsInnerNetlinkError::MESSAGE_BUFFER_SIZE];
+        assert_eq!(
+            message_read_with_length_past_the_buffer(&full, message_len),
+            "x".repeat(NetnsInnerNetlinkError::MESSAGE_BUFFER_SIZE)
+        );
+    }
+}
+
+fn add_unknown_link_kind(_: ()) -> Result<(), NetnsExecutionError<()>> {
+    use crate::socket::{NetlinkSocket, RequestBuilder};
+
+    let mut socket =
+        NetlinkSocket::new_vectored(crate::netlink::socket::NlSocketType::NETLINK_ROUTE)?;
+    let builder: crate::rtnetlink::link::AddLinkMsgBuilder<_> =
+        socket.message_builder(("nlrs-extack0".to_string(), "nlrs-no-such-kind".to_string()));
+    builder.call().map_err(crate::ResponseError::into_unit)?;
+    Ok(())
+}
+
+fn assert_unknown_device_type(
+    result: Result<Result<(), NetnsExecutionError<()>>, NetnsEnterError>,
+) {
+    const EOPNOTSUPP: i32 = 95;
+    match result {
+        Ok(Err(NetnsExecutionError::ResponseError(crate::ResponseError::HeaderParse(
+            crate::netlink::msg::NlMsgHeaderParseError::Netlink(EOPNOTSUPP, ext_ack),
+        )))) => assert_eq!(ext_ack.message.as_deref(), Some("Unknown device type")),
+        other => panic!("expected a netlink error, got {other:?}"),
+    }
+}
+
+/// Runs inside the `nlrs-extack` namespace. Needs a disposable user and mount
+/// namespace, for instance:
+///
+/// ```sh
+/// unshare -rnm --propagation private sh -c 'mount -t tmpfs none /run &&
+///   mkdir /run/netns && ip netns add nlrs-extack &&
+///   cargo test --all-features execution_reports_the_extended_ack -- --ignored'
+/// ```
+#[test]
+#[ignore = "needs the nlrs-extack network namespace"]
+fn execution_reports_the_extended_ack() {
+    assert_unknown_device_type(execute_into_netns("nlrs-extack", add_unknown_link_kind, ()));
+    #[cfg(feature = "tokio-netns")]
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .expect("build Tokio runtime");
+        assert_unknown_device_type(runtime.block_on(async_execute_into_netns(
+            "nlrs-extack",
+            add_unknown_link_kind,
+            (),
+        )));
+    }
+}
