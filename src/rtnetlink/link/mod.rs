@@ -7,6 +7,7 @@ pub mod ipvlan;
 pub mod mac;
 pub mod master;
 pub mod mtu;
+pub mod name;
 mod state;
 pub mod veth;
 pub mod vlan;
