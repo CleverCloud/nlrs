@@ -126,7 +126,10 @@ where
     /// the request must be already sent.
     /// messages whose sequence number is not the one of the request in the sender buffer,
     /// such as replies to an earlier request, are dropped and reading goes on.
-    /// when the sender buffer holds no request header, no message is dropped
+    /// when the sender buffer holds no request header, no message is dropped.
+    ///
+    /// it only reads the replies to the request currently in the sender buffer:
+    /// it is not meant for listening to multicast notifications
     pub fn receive(&mut self) -> Result<usize, std::io::Error> {
         // clearing receiving buffer
         self.rcv_buffer.seek(SeekFrom::Start(0))?;
@@ -364,7 +367,10 @@ where
     /// the request must be already sent.
     /// messages whose sequence number is not the one of the request in the sender buffer,
     /// such as replies to an earlier request, are dropped and reading goes on.
-    /// when the sender buffer holds no request header, no message is dropped
+    /// when the sender buffer holds no request header, no message is dropped.
+    ///
+    /// it only reads the replies to the request currently in the sender buffer:
+    /// it is not meant for listening to multicast notifications
     pub async fn receive(&mut self) -> Result<usize, std::io::Error> {
         use std::io::{Seek, SeekFrom};
 
