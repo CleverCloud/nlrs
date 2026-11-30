@@ -13,7 +13,14 @@ unsafe extern "C" {
     #[doc(hidden)]
     fn send(__fd: c_int, __buf: *const u8, __n: usize, __flags: c_int) -> usize;
     #[doc(hidden)]
-    fn recv(__fd: c_int, __buf: *mut u8, __n: usize, __flags: c_int) -> usize;
+    fn recvfrom(
+        __fd: c_int,
+        __buf: *mut u8,
+        __n: usize,
+        __flags: c_int,
+        __addr: *mut sockaddr_nl,
+        __addr_len: *mut u32,
+    ) -> usize;
     #[doc(hidden)]
     fn setsockopt(
         sockfd: i32,
@@ -229,16 +236,46 @@ impl NlSocket {
         }
     }
 
-    /// recieve bytes from a netlink socket
+    /// recieve bytes the kernel sent to a netlink socket
+    ///
+    /// datagrams from any other netlink port, such as another process, are dropped
+    /// and reading goes on: use [`NlSocket::recv_from`] to receive them.
     ///
     /// be carefull, you must provide a big enough buffer, otherwise, you will lost part of a message
     pub fn recv(&self, buffer: &mut [u8]) -> Result<usize, std::io::Error> {
+        loop {
+            let (len, sender) = self.recv_from(buffer)?;
+            // the kernel sends from port 0
+            if sender.pid == 0 {
+                return Ok(len);
+            }
+        }
+    }
+
+    /// recieve bytes from a netlink socket, and the address of their sender
+    ///
+    /// be carefull, you must provide a big enough buffer, otherwise, you will lost part of a message
+    pub fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, sockaddr_nl), std::io::Error> {
         const RECV_ERR: usize = -1isize as usize;
+        let mut sender = sockaddr_nl {
+            family: 0,
+            pad: 0,
+            pid: 0,
+            groups: 0,
+        };
+        let mut sender_len = SOCKADDR_NL_LEN;
 
         unsafe {
-            match recv(self.fd, std::ptr::from_mut(buffer).cast(), buffer.len(), 0) {
+            match recvfrom(
+                self.fd,
+                std::ptr::from_mut(buffer).cast(),
+                buffer.len(),
+                0,
+                std::ptr::from_mut(&mut sender),
+                std::ptr::from_mut(&mut sender_len),
+            ) {
                 RECV_ERR => Err(std::io::Error::last_os_error()),
-                len => Ok(len),
+                len => Ok((len, sender)),
             }
         }
     }
@@ -271,7 +308,7 @@ impl Write for NlSocket {
 }
 
 impl Read for NlSocket {
-    /// recieve bytes from a netlink socket
+    /// recieve bytes the kernel sent to a netlink socket, see [`NlSocket::recv`]
     ///
     /// be carefull, you must provide a big enough buffer, otherwise, you will lost part of a message
     #[inline]
