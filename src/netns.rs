@@ -531,6 +531,7 @@ pub enum NetnsInnerExecutionError {
     ResponseErrorIo(NetnsInnerIoError),
     ResponseErrorHeaderParseIo(NetnsInnerIoError),
     ResponseErrorHeaderParseNetlink(i32),
+    ResponseErrorHeaderParseDumpInterrupted,
     ResponseErrorHeaderParseDataLoss = INNER_EXECUTION_ERROR_LAST_TAG,
 }
 
@@ -540,7 +541,7 @@ pub enum NetnsInnerExecutionError {
 // appended after it fails `inner_execution_error_tag`; both fail to compile.
 // Insert a new variant before the last one and raise the last bound.
 const INNER_EXECUTION_ERROR_FIRST_TAG: u32 = 1;
-const INNER_EXECUTION_ERROR_LAST_TAG: u32 = 10;
+const INNER_EXECUTION_ERROR_LAST_TAG: u32 = 11;
 
 const fn bounded_tag(error: &NetnsInnerExecutionError) -> u32 {
     // SAFETY: `#[repr(C, u32)]` stores the discriminant in the leading u32.
@@ -575,6 +576,9 @@ const fn inner_execution_error_tag(error: &NetnsInnerExecutionError) -> u32 {
         }
         E::ResponseErrorHeaderParseNetlink(_) => {
             const { bounded_tag(&E::ResponseErrorHeaderParseNetlink(0)) }
+        }
+        E::ResponseErrorHeaderParseDumpInterrupted => {
+            const { bounded_tag(&E::ResponseErrorHeaderParseDumpInterrupted) }
         }
         E::ResponseErrorHeaderParseDataLoss => {
             const { bounded_tag(&E::ResponseErrorHeaderParseDataLoss) }
@@ -641,6 +645,11 @@ impl From<NetnsInnerExecutionError> for NetnsExecutionError<()> {
                     crate::netlink::msg::NlMsgHeaderParseError::DataLoss,
                 ))
             }
+            NetnsInnerExecutionError::ResponseErrorHeaderParseDumpInterrupted => {
+                NetnsExecutionError::ResponseError(crate::ResponseError::HeaderParse(
+                    crate::netlink::msg::NlMsgHeaderParseError::DumpInterrupted,
+                ))
+            }
         }
     }
 }
@@ -682,6 +691,9 @@ impl<P> From<NetnsExecutionError<P>> for NetnsInnerExecutionError {
                         }
                         crate::netlink::msg::NlMsgHeaderParseError::DataLoss => {
                             NetnsInnerExecutionError::ResponseErrorHeaderParseDataLoss
+                        }
+                        crate::netlink::msg::NlMsgHeaderParseError::DumpInterrupted => {
+                            NetnsInnerExecutionError::ResponseErrorHeaderParseDumpInterrupted
                         }
                     }
                 }
