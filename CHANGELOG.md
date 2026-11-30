@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NlSocket::recv_from` receives a datagram and returns the netlink address of its sender.
 - Link dumps parse `IFLA_MASTER` into `LinkAttribute::Master`, the index of the bridge or bond a link is enslaved to.
 - Link dumps parse `IFLA_LINKINFO` into `LinkAttribute::LinkInfo`, which carries the link kind (`IFLA_INFO_KIND`: `bridge`, `tun`, `veth`, ...) and the slave kind (`IFLA_INFO_SLAVE_KIND`).
+- `GetLinkMsgBuilder` gets one link by index or by name (`GetLinkInput`) with a single `RTM_GETLINK` request instead of a full dump.
 
 ### ✍️ Changed
 

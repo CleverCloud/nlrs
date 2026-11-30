@@ -21,6 +21,8 @@ pub enum GetLinkParseError {
     UnparsableOperState,
     UnparsableGroup,
     NoInterfaceName,
+    /// the kernel answered a single link request without any link message
+    NoLink,
 }
 
 #[derive(Debug)]
@@ -276,6 +278,114 @@ impl<'a, Buffer: std::io::Write> MessageBuilder<'a> for GetAllLinkMsgBuilder<'a,
     }
 }
 
+/// which link a [`GetLinkMsgBuilder`] asks for
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetLinkInput {
+    /// the link with this interface index
+    Index(i32),
+    /// the link with this interface name (`IFLA_IFNAME`)
+    Name(String),
+}
+
+/// set message type and flags for a single link RTM_GETLINK request
+pub fn get_link_nl_header(header: &mut NlMsgHeader) {
+    header.r#type = super::RTM_GETLINK;
+    header.flags = NLM_F_REQUEST;
+}
+
+/// Gets one link by index or by name via `RTM_GETLINK`, without dumping every link.
+///
+/// This is the netlink equivalent of `ip link show dev <iface>`.
+/// An unknown link is answered by the kernel with `ENODEV`, returned as
+/// [`crate::ResponseError::HeaderParse`] holding
+/// [`crate::netlink::msg::NlMsgHeaderParseError::Netlink`]`(19)`.
+///
+/// ```rust
+/// use nlrs::{
+///     netlink::socket::NlSocketType,
+///     rtnetlink::link::{GetLinkInput, GetLinkMsgBuilder},
+///     socket::{NetlinkSocket, RequestBuilder},
+/// };
+///
+/// if let Ok(mut socket) = NetlinkSocket::new_vectored(NlSocketType::NETLINK_ROUTE) {
+///     let req: GetLinkMsgBuilder<_> = socket.message_builder(GetLinkInput::Name("lo".to_string()));
+///     println!("{:#?}", req.call());
+/// }
+/// ```
+#[derive(Debug)]
+pub struct GetLinkMsgBuilder<'a, Buffer: std::io::Write> {
+    pub buffer: &'a mut Buffer,
+    pub nl_msg_header: NlMsgHeader,
+    pub if_info_msg: super::IfInfoMsg,
+    /// written as `IFLA_IFNAME` when set, the interface index is then 0
+    pub if_name: Option<String>,
+}
+
+impl<'a, Buffer: std::io::Write> MessageBuilder<'a> for GetLinkMsgBuilder<'a, Buffer> {
+    type Buffer = Buffer;
+    type Input = GetLinkInput;
+    type Output = LinkDetails;
+    type ParseError = GetLinkParseError;
+
+    fn new_with_header(
+        buffer: &'a mut Self::Buffer,
+        mut nl_msg_header: NlMsgHeader,
+        input: Self::Input,
+    ) -> Self {
+        get_link_nl_header(&mut nl_msg_header);
+
+        let (interface_index, if_name) = match input {
+            GetLinkInput::Index(interface_index) => (interface_index, None),
+            GetLinkInput::Name(if_name) => (0, Some(if_name)),
+        };
+
+        Self {
+            buffer,
+            nl_msg_header,
+            if_info_msg: super::IfInfoMsg::new(interface_index),
+            if_name,
+        }
+    }
+
+    fn build(mut self) -> Result<(&'a mut Self::Buffer, usize), std::io::Error> {
+        let mut written_bytes: usize = 0;
+        self.nl_msg_header.set_playload_length(
+            super::IfInfoMsg::SIZE
+                + self.if_name.as_ref().map_or(0, |if_name| {
+                    crate::netlink::attr::set_string_length_aligned(if_name.len())
+                }),
+        );
+
+        written_bytes += self.nl_msg_header.write(self.buffer)?;
+        written_bytes += self.if_info_msg.write(self.buffer)?;
+
+        if let Some(if_name) = &self.if_name {
+            written_bytes += crate::netlink::attr::write_string_attr(
+                self.buffer,
+                super::link_attributes::IFLA_IFNAME,
+                if_name,
+            )?;
+        }
+
+        Ok((self.buffer, written_bytes))
+    }
+
+    fn parse_response(
+        reader: &mut impl std::io::Read,
+    ) -> Result<Self::Output, crate::ResponseError<Self::ParseError>> {
+        read_get_link_response(reader)
+            .next()
+            .ok_or(crate::ResponseError::ProtocolParse(
+                GetLinkParseError::NoLink,
+            ))?
+            .map_err(crate::ResponseError::<Self::ParseError>::HeaderParse)
+            .and_then(core::convert::identity)
+            .and_then(|raw_link_details| {
+                LinkDetails::try_from(raw_link_details).map_err(crate::ResponseError::ProtocolParse)
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +492,109 @@ mod tests {
                 .attributes
                 .iter()
                 .any(|a| matches!(a, super::super::LinkAttribute::Mtu(1500)))
+        );
+    }
+
+    /// a single link request, built into a plain vector
+    fn build_get_link(input: GetLinkInput) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        let (_, written) = GetLinkMsgBuilder::new_with_header(
+            &mut buffer,
+            NlMsgHeader::new_with_seq_and_pid(1, 0),
+            input,
+        )
+        .build()
+        .expect("build should succeed");
+        assert_eq!(written, buffer.len());
+        buffer
+    }
+
+    #[test]
+    fn get_link_by_index_is_a_single_request() {
+        let bytes = build_get_link(GetLinkInput::Index(42));
+        let header = NlMsgHeader::read(&mut &bytes[..]).unwrap();
+        let (len, r#type, flags) = (header.len, header.r#type, header.flags);
+        assert_eq!(
+            len as usize,
+            NlMsgHeader::SIZE + super::super::IfInfoMsg::SIZE
+        );
+        assert_eq!(len as usize, bytes.len());
+        assert_eq!(r#type, super::super::RTM_GETLINK);
+        // no NLM_F_DUMP: the kernel answers with this link only
+        assert_eq!(flags, NLM_F_REQUEST);
+        let if_info_msg = super::super::IfInfoMsg::read(&mut &bytes[NlMsgHeader::SIZE..]).unwrap();
+        let index = if_info_msg.ifi_index;
+        assert_eq!(index, 42);
+    }
+
+    #[test]
+    fn get_link_by_name_sends_ifla_ifname() {
+        let bytes = build_get_link(GetLinkInput::Name("eth0".to_string()));
+        let header = NlMsgHeader::read(&mut &bytes[..]).unwrap();
+        let (len, flags) = (header.len, header.flags);
+        assert_eq!(len as usize, bytes.len());
+        assert_eq!(flags, NLM_F_REQUEST);
+        let if_info_msg = super::super::IfInfoMsg::read(&mut &bytes[NlMsgHeader::SIZE..]).unwrap();
+        let index = if_info_msg.ifi_index;
+        assert_eq!(index, 0);
+
+        let mut expected = Vec::new();
+        write_string_attr(
+            &mut expected,
+            super::super::link_attributes::IFLA_IFNAME,
+            "eth0",
+        )
+        .unwrap();
+        assert_eq!(
+            &bytes[NlMsgHeader::SIZE + super::super::IfInfoMsg::SIZE..],
+            expected
+        );
+    }
+
+    #[test]
+    fn get_link_parses_the_single_answer() {
+        let mut attributes = Vec::new();
+        write_string_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_IFNAME,
+            "lo",
+        )
+        .unwrap();
+        let mut bytes = link_message(1, &attributes);
+        // a single link answer is not a multipart message and has no NLMSG_DONE
+        bytes[6..8].copy_from_slice(&0u16.to_le_bytes());
+
+        let mut reader = &bytes[..];
+        let link = <GetLinkMsgBuilder<'_, Vec<u8>> as MessageBuilder>::parse_response(&mut reader)
+            .expect("answer should parse");
+        assert_eq!(link.index, 1);
+        assert_eq!(link.name, "lo");
+        assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn get_link_reports_kernel_error() {
+        // NLMSG_ERROR carrying -ENODEV and the echoed request header
+        let mut header = NlMsgHeader::new_with_seq_and_pid(1, 0);
+        header.r#type = crate::netlink::msg::types::NLMSG_ERROR;
+        header.set_playload_length(4 + NlMsgHeader::SIZE);
+        let mut bytes = Vec::new();
+        header.write(&mut bytes).unwrap();
+        bytes.extend_from_slice(&(-19i32).to_le_bytes());
+        NlMsgHeader::new_with_seq_and_pid(1, 0)
+            .write(&mut bytes)
+            .unwrap();
+
+        let result =
+            <GetLinkMsgBuilder<'_, Vec<u8>> as MessageBuilder>::parse_response(&mut &bytes[..]);
+        assert!(
+            matches!(
+                result,
+                Err(crate::ResponseError::HeaderParse(
+                    crate::netlink::msg::NlMsgHeaderParseError::Netlink(19)
+                ))
+            ),
+            "got {result:?}"
         );
     }
 
