@@ -26,10 +26,12 @@
 //! use nlrs::socket::{NetlinkSocket, RequestBuilder};
 //!
 //! if let Ok(mut socket) = NetlinkSocket::new_vectored(NlSocketType::NETLINK_ROUTE) {
-//!     let req: AddAddressMsgBuilder<_> = socket.message_builder(AddressInput {
+//!     let mut req: AddAddressMsgBuilder<_> = socket.message_builder(AddressInput {
 //!         ip_address: core::net::IpAddr::from([127, 0, 0, 2]),
 //!         interface_index: 1,
 //!     });
+//!     // 127.0.0.2/8, the mask defaults to the full address length (/32 or /128)
+//!     req.set_mask(8).expect("8 is a valid ipv4 prefix length");
 //!     _ = req.call();
 //! };
 //! ```
@@ -333,6 +335,39 @@ impl AddressInput {
     }
 }
 
+/// a cidr network mask longer than the address it applies to
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidPrefixLength {
+    /// the refused prefix length
+    pub prefix_length: u8,
+    /// the longest prefix length of the address family: 32 for ipv4, 128 for ipv6
+    pub max: u8,
+}
+
+impl core::fmt::Display for InvalidPrefixLength {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "prefix length {} is longer than {}",
+            self.prefix_length, self.max
+        )
+    }
+}
+
+impl core::error::Error for InvalidPrefixLength {}
+
+/// return `prefix_length` if it fits `ip_address`
+fn check_prefix_length(
+    ip_address: &std::net::IpAddr,
+    prefix_length: u8,
+) -> Result<u8, InvalidPrefixLength> {
+    let max = if ip_address.is_ipv4() { 32 } else { 128 };
+    if prefix_length > max {
+        return Err(InvalidPrefixLength { prefix_length, max });
+    }
+    Ok(prefix_length)
+}
+
 /// set message type and flags for a RTM_NEWADDR request
 pub fn add_addr_nl_header(header: &mut NlMsgHeader) {
     const FLAGS: u16 = NLM_F_REQUEST | NLM_F_ACK | NLM_F_EXCL | NLM_F_CREATE;
@@ -358,6 +393,18 @@ impl<'a, Buffer: std::io::Write> AddAddressMsgBuilder<'a, Buffer> {
     #[inline]
     pub unsafe fn set_mask_unchecked(&mut self, cidr_mask: u8) {
         self.if_addr_msg.ifa_prefixlen = cidr_mask;
+    }
+
+    /// set cidr network mask, checked against the address family
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidPrefixLength`] when `cidr_mask` is above 32 for an ipv4 address or above 128 for
+    /// an ipv6 address, the mask is then left unchanged
+    #[inline]
+    pub fn set_mask(&mut self, cidr_mask: u8) -> Result<(), InvalidPrefixLength> {
+        self.if_addr_msg.ifa_prefixlen = check_prefix_length(&self.ip_address, cidr_mask)?;
+        Ok(())
     }
 }
 
@@ -448,6 +495,18 @@ impl<'a, Buffer: std::io::Write> DelAddressMsgBuilder<'a, Buffer> {
     pub unsafe fn set_mask_unchecked(&mut self, cidr_mask: u8) {
         self.if_addr_msg.ifa_prefixlen = cidr_mask;
     }
+
+    /// set cidr network mask, checked against the address family
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidPrefixLength`] when `cidr_mask` is above 32 for an ipv4 address or above 128 for
+    /// an ipv6 address, the mask is then left unchanged
+    #[inline]
+    pub fn set_mask(&mut self, cidr_mask: u8) -> Result<(), InvalidPrefixLength> {
+        self.if_addr_msg.ifa_prefixlen = check_prefix_length(&self.ip_address, cidr_mask)?;
+        Ok(())
+    }
 }
 
 impl<'a, Buffer: std::io::Write> MessageBuilder<'a> for DelAddressMsgBuilder<'a, Buffer> {
@@ -507,5 +566,95 @@ impl<'a, Buffer: std::io::Write> MessageBuilder<'a> for DelAddressMsgBuilder<'a,
     ) -> Result<Self::Output, crate::ResponseError<Self::ParseError>> {
         crate::netlink::msg::validate_ack(reader)
             .map_err(crate::ResponseError::<Self::ParseError>::HeaderParse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// offset of `ifa_prefixlen` in a built request
+    const PREFIX_LENGTH_OFFSET: usize = NlMsgHeader::SIZE + 1;
+
+    fn add_builder(
+        buffer: &mut Vec<u8>,
+        ip_address: std::net::IpAddr,
+    ) -> AddAddressMsgBuilder<'_, Vec<u8>> {
+        AddAddressMsgBuilder::new_with_header(
+            buffer,
+            NlMsgHeader::new_with_seq_and_pid(1, 0),
+            AddressInput::new(ip_address, 2),
+        )
+    }
+
+    fn del_builder(
+        buffer: &mut Vec<u8>,
+        ip_address: std::net::IpAddr,
+    ) -> DelAddressMsgBuilder<'_, Vec<u8>> {
+        DelAddressMsgBuilder::new_with_header(
+            buffer,
+            NlMsgHeader::new_with_seq_and_pid(1, 0),
+            AddressInput::new(ip_address, 2),
+        )
+    }
+
+    #[test]
+    fn set_mask_writes_a_valid_prefix_length() {
+        let v4 = std::net::IpAddr::from([10, 0, 0, 1]);
+        let v6 = std::net::IpAddr::from([0xfd00, 0, 0, 0, 0, 0, 0, 1]);
+
+        for (ip_address, cidr_mask) in [(v4, 0), (v4, 24), (v4, 32), (v6, 64), (v6, 128)] {
+            let mut buffer = Vec::new();
+            let mut builder = add_builder(&mut buffer, ip_address);
+            assert_eq!(builder.set_mask(cidr_mask), Ok(()));
+            builder.build().unwrap();
+            assert_eq!(
+                buffer[PREFIX_LENGTH_OFFSET], cidr_mask,
+                "add {ip_address}/{cidr_mask}"
+            );
+
+            let mut buffer = Vec::new();
+            let mut builder = del_builder(&mut buffer, ip_address);
+            assert_eq!(builder.set_mask(cidr_mask), Ok(()));
+            builder.build().unwrap();
+            assert_eq!(
+                buffer[PREFIX_LENGTH_OFFSET], cidr_mask,
+                "del {ip_address}/{cidr_mask}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_mask_refuses_a_prefix_longer_than_the_address() {
+        let v4 = std::net::IpAddr::from([10, 0, 0, 1]);
+        let v6 = std::net::IpAddr::from([0xfd00, 0, 0, 0, 0, 0, 0, 1]);
+
+        for (ip_address, cidr_mask, max) in [(v4, 33, 32), (v4, 255, 32), (v6, 129, 128)] {
+            let expected = Err(InvalidPrefixLength {
+                prefix_length: cidr_mask,
+                max,
+            });
+
+            let mut buffer = Vec::new();
+            let mut builder = add_builder(&mut buffer, ip_address);
+            assert_eq!(
+                builder.set_mask(cidr_mask),
+                expected,
+                "add {ip_address}/{cidr_mask}"
+            );
+            builder.build().unwrap();
+            // the default full-length mask is kept
+            assert_eq!(buffer[PREFIX_LENGTH_OFFSET], max);
+
+            let mut buffer = Vec::new();
+            let mut builder = del_builder(&mut buffer, ip_address);
+            assert_eq!(
+                builder.set_mask(cidr_mask),
+                expected,
+                "del {ip_address}/{cidr_mask}"
+            );
+            builder.build().unwrap();
+            assert_eq!(buffer[PREFIX_LENGTH_OFFSET], max);
+        }
     }
 }
