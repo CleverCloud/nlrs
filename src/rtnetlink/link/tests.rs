@@ -102,7 +102,8 @@ fn link_and_address_messages_against_the_kernel() {
     assert!(matches!(
         req.call(),
         Err(ResponseError::HeaderParse(NlMsgHeaderParseError::Netlink(
-            ENODEV
+            ENODEV,
+            _
         )))
     ));
 
@@ -136,7 +137,8 @@ fn link_and_address_messages_against_the_kernel() {
     assert!(matches!(
         req.call(),
         Err(ResponseError::HeaderParse(NlMsgHeaderParseError::Netlink(
-            ENODEV
+            ENODEV,
+            _
         )))
     ));
 }

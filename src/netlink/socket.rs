@@ -192,7 +192,7 @@ impl NlSocket {
             }?
         };
 
-        Ok(NlSocket {
+        let mut socket = NlSocket {
             fd,
             socket_address: sockaddr_nl {
                 family: AF_NETLINK as u16,
@@ -200,7 +200,11 @@ impl NlSocket {
                 pid: unsafe { getpid() } as u32,
                 groups: 0,
             },
-        })
+        };
+        // optional: a kernel refusing it still reports errors, without the extended acknowledgement
+        let _ = socket.set_extended_ack();
+
+        Ok(socket)
     }
 
     pub fn bind(&mut self) -> Result<(), NlSocketError> {
@@ -265,6 +269,30 @@ impl NlSocket {
                 self.fd,
                 SOL_NETLINK,
                 NETLINK_GET_STRICT_CHK,
+                core::ptr::from_ref(&value).cast(),
+                core::mem::size_of::<i32>(),
+            ) == -1
+            {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// ask the kernel for extended acknowledgements (NETLINK_EXT_ACK)
+    ///
+    /// error replies then carry a message and the offset of the invalid attribute,
+    /// see [`crate::netlink::msg::NlExtAck`]. [`NlSocket::open`] already tries to set it.
+    pub fn set_extended_ack(&mut self) -> Result<(), std::io::Error> {
+        const NETLINK_EXT_ACK: i32 = 11;
+        let value: i32 = 1;
+
+        unsafe {
+            if setsockopt(
+                self.fd,
+                SOL_NETLINK,
+                NETLINK_EXT_ACK,
                 core::ptr::from_ref(&value).cast(),
                 core::mem::size_of::<i32>(),
             ) == -1
@@ -384,6 +412,8 @@ impl Drop for NlSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::netlink::msg::NlMsgHeaderParseError;
+    use crate::socket::{NetlinkSocket, RequestBuilder};
 
     unsafe extern "C" {
         fn fork() -> c_int;
@@ -473,5 +503,32 @@ mod tests {
         assert_ne!(first.socket_address.pid, 0);
         assert_ne!(second.socket_address.pid, 0);
         assert_ne!(first.socket_address.pid, second.socket_address.pid);
+    }
+
+    /// Needs `CAP_NET_ADMIN` over a network namespace, for instance a disposable one:
+    ///
+    /// ```sh
+    /// unshare -rn cargo test extended_ack_reports_the_kernel_message -- --ignored
+    /// ```
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN in a network namespace"]
+    fn extended_ack_reports_the_kernel_message() {
+        const EOPNOTSUPP: i32 = 95;
+
+        let mut socket =
+            NetlinkSocket::new_vectored(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
+        let builder: crate::rtnetlink::link::AddLinkMsgBuilder<_> =
+            socket.message_builder(("nlrs-extack0".to_string(), "nlrs-no-such-kind".to_string()));
+
+        match builder.call() {
+            Err(crate::ResponseError::HeaderParse(NlMsgHeaderParseError::Netlink(
+                errno,
+                ext_ack,
+            ))) => {
+                assert_eq!(errno, EOPNOTSUPP);
+                assert_eq!(ext_ack.message.as_deref(), Some("Unknown device type"));
+            }
+            other => panic!("expected a netlink error, got {other:?}"),
+        }
     }
 }

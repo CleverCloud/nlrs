@@ -87,7 +87,7 @@ fn well_formed_error_message_still_reports_the_errno() {
     let mut iter = NlMsgIter::new(&mut reader, payload_len);
 
     match iter.next() {
-        Some(Err(NlMsgHeaderParseError::Netlink(22))) => {}
+        Some(Err(NlMsgHeaderParseError::Netlink(22, _))) => {}
         other => panic!("expected Netlink(22), got {other:?}"),
     }
     assert!(reader.is_empty());

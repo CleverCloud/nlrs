@@ -80,7 +80,7 @@ fn receive_drops_a_stale_acknowledgement() {
     assert_eq!(socket.receive().unwrap(), reply.len());
     assert!(matches!(
         validate_ack(&mut socket),
-        Err(NlMsgHeaderParseError::Netlink(EPERM))
+        Err(NlMsgHeaderParseError::Netlink(EPERM, _))
     ));
 }
 
@@ -122,7 +122,7 @@ fn receive_drops_a_stale_message_sharing_a_datagram() {
     assert_eq!(socket.receive().unwrap(), reply.len());
     assert!(matches!(
         validate_ack(&mut socket),
-        Err(NlMsgHeaderParseError::Netlink(EPERM))
+        Err(NlMsgHeaderParseError::Netlink(EPERM, _))
     ));
 }
 

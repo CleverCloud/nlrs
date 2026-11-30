@@ -637,7 +637,10 @@ impl From<NetnsInnerExecutionError> for NetnsExecutionError<()> {
             }
             NetnsInnerExecutionError::ResponseErrorHeaderParseNetlink(err) => {
                 NetnsExecutionError::ResponseError(crate::ResponseError::HeaderParse(
-                    crate::netlink::msg::NlMsgHeaderParseError::Netlink(err),
+                    crate::netlink::msg::NlMsgHeaderParseError::Netlink(
+                        err,
+                        crate::netlink::msg::NlExtAck::default(),
+                    ),
                 ))
             }
             NetnsInnerExecutionError::ResponseErrorHeaderParseDataLoss => {
@@ -686,7 +689,7 @@ impl<P> From<NetnsExecutionError<P>> for NetnsInnerExecutionError {
                         crate::netlink::msg::NlMsgHeaderParseError::Io(error) => {
                             NetnsInnerExecutionError::ResponseErrorHeaderParseIo(error.into())
                         }
-                        crate::netlink::msg::NlMsgHeaderParseError::Netlink(err) => {
+                        crate::netlink::msg::NlMsgHeaderParseError::Netlink(err, _) => {
                             NetnsInnerExecutionError::ResponseErrorHeaderParseNetlink(err)
                         }
                         crate::netlink::msg::NlMsgHeaderParseError::DataLoss => {
