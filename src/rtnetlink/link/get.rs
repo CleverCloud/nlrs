@@ -140,10 +140,9 @@ pub fn read_link_attr(
         )
         .map(super::LinkAttribute::Group),
 
-        other => {
-            crate::netlink::utils::skip_n_bytes(reader, attribute.len as usize)?;
-            Ok(super::LinkAttribute::Other(other))
-        }
+        other => crate::netlink::attr::read_vec_attr(reader, attribute.len as usize)
+            .map_err(crate::ResponseError::from)
+            .map(|payload| super::LinkAttribute::Other(other, payload)),
     }
 }
 
@@ -595,6 +594,63 @@ mod tests {
                 ))
             ),
             "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn dump_keeps_unknown_attribute_payload() {
+        let mut attributes = Vec::new();
+        write_string_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_IFNAME,
+            "tap0",
+        )
+        .unwrap();
+        write_u32_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_TXQLEN,
+            1000,
+        )
+        .unwrap();
+        // 5 bytes payload, padded to 8 on the wire
+        crate::netlink::attr::write_slice_attr(&mut attributes, 0x7ff0, &[1, 2, 3, 4, 5]).unwrap();
+        write_u32_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_MTU,
+            1400,
+        )
+        .unwrap();
+
+        let mut bytes = link_message(9, &attributes);
+        bytes.extend(done_message());
+
+        let links = parse_dump(&bytes);
+        assert_eq!(links.len(), 1);
+        let others: Vec<(u16, &[u8])> = links[0]
+            .attributes
+            .iter()
+            .filter_map(|a| match a {
+                super::super::LinkAttribute::Other(r#type, payload) => {
+                    Some((*r#type, payload.as_slice()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            others,
+            [
+                (
+                    super::super::link_attributes::IFLA_TXQLEN,
+                    &1000u32.to_le_bytes()[..]
+                ),
+                (0x7ff0, &[1, 2, 3, 4, 5][..]),
+            ]
+        );
+        assert!(
+            links[0]
+                .attributes
+                .iter()
+                .any(|a| matches!(a, super::super::LinkAttribute::Mtu(1400)))
         );
     }
 
