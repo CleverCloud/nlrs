@@ -62,6 +62,30 @@ pub const SOCK_CLOEXEC: i32 = 0o2_000_000;
 /// (`SOCK_CLOEXEC` from `<sys/socket.h>`), for use with [`NlSocket::open_with_flags`].
 #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
 pub const SOCK_CLOEXEC: i32 = 0x40_0000;
+/// socket type flag opening the socket non-blocking, to combine with
+/// [`NlSocket::open_with_flags`] (the kernel defines it as `O_NONBLOCK`)
+#[cfg(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6",
+))]
+pub const SOCK_NONBLOCK: i32 = 0x0080;
+/// socket type flag opening the socket non-blocking, to combine with
+/// [`NlSocket::open_with_flags`] (the kernel defines it as `O_NONBLOCK`)
+#[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+pub const SOCK_NONBLOCK: i32 = 0x4000;
+/// socket type flag opening the socket non-blocking, to combine with
+/// [`NlSocket::open_with_flags`] (the kernel defines it as `O_NONBLOCK`)
+#[cfg(not(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6",
+    target_arch = "sparc",
+    target_arch = "sparc64",
+)))]
+pub const SOCK_NONBLOCK: i32 = 0x0800;
 pub const NL_SOCKET_DUMP_SIZE: usize = i16::MAX as usize + 1;
 // TODO NL_SOCKET_BUFFER_SIZE (sysconf(_SC_PAGESIZE) < 8192L ? sysconf(_SC_PAGESIZE) : 8192L)
 
