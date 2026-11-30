@@ -146,46 +146,59 @@ pub fn read_link_attr(
     }
 }
 
-/// one attribute nested in `IFLA_LINKINFO`, `None` for those [`super::LinkInfo`] does not keep
-fn read_link_info_attr<R: std::io::Read>(
-    reader: &mut R,
-    attribute: crate::netlink::attr::NlAttribute,
-) -> Result<Option<(u16, String)>, crate::ResponseError<GetLinkParseError>> {
-    let r#type = attribute.r#type;
-    match r#type {
-        super::link_info_attributes::IFLA_INFO_KIND
-        | super::link_info_attributes::IFLA_INFO_SLAVE_KIND => crate::netlink::attr::recover_read(
-            reader,
-            attribute.len as usize,
-            crate::netlink::attr::read_string_attr,
-            crate::ResponseError::ProtocolParse(GetLinkParseError::UnparsableLinkInfo),
-        )
-        .map(|kind| Some((r#type, kind))),
-        _ => {
-            crate::netlink::utils::skip_n_bytes(reader, attribute.len as usize)?;
-            Ok(None)
+/// a C string attribute payload without its trailing NUL, `None` if empty or not UTF-8
+fn link_info_kind(payload: &[u8]) -> Option<String> {
+    let (_nul, text) = payload.split_last()?;
+    std::str::from_utf8(text).ok().map(str::to_owned)
+}
+
+/// walk the attributes nested in an `IFLA_LINKINFO` payload, `None` on any inconsistency
+fn parse_link_info(mut payload: &[u8]) -> Option<super::LinkInfo> {
+    use crate::netlink::attr::{NlAttribute, nl_attr_align};
+
+    let mut link_info = super::LinkInfo::default();
+
+    while !payload.is_empty() {
+        let header = payload.get(..NlAttribute::SIZE)?;
+        let len = usize::from(u16::from_ne_bytes([header[0], header[1]]));
+        let r#type = u16::from_ne_bytes([header[2], header[3]]);
+        // `len` counts the header: shorter than it, or past the parent, is malformed
+        let value = payload.get(NlAttribute::SIZE..len)?;
+
+        match r#type {
+            super::link_info_attributes::IFLA_INFO_KIND => {
+                link_info.kind = Some(link_info_kind(value)?)
+            }
+            super::link_info_attributes::IFLA_INFO_SLAVE_KIND => {
+                link_info.slave_kind = Some(link_info_kind(value)?)
+            }
+            _ => {}
         }
+
+        // like the kernel's nla_next, the last attribute may end without its padding
+        payload = &payload[nl_attr_align(len).min(payload.len())..];
     }
+
+    Some(link_info)
 }
 
 /// read the payload of a nested `IFLA_LINKINFO` attribute
+///
+/// exactly `len` bytes are read whatever they hold, so the attributes that follow stay aligned.
+///
+/// # Errors
+///
+/// [`GetLinkParseError::UnparsableLinkInfo`] when a nested attribute is shorter than its header,
+/// overruns `len`, or carries an empty or non UTF-8 kind
 pub fn read_link_info<R: std::io::Read>(
     reader: &mut R,
     len: usize,
 ) -> Result<super::LinkInfo, crate::ResponseError<GetLinkParseError>> {
-    let mut link_info = super::LinkInfo::default();
+    let payload = crate::netlink::attr::read_vec_attr(reader, len)?;
 
-    for nested in crate::netlink::attr::NlAttributeIter::new(reader, read_link_info_attr, len) {
-        match nested?? {
-            Some((super::link_info_attributes::IFLA_INFO_KIND, kind)) => {
-                link_info.kind = Some(kind)
-            }
-            Some((_, slave_kind)) => link_info.slave_kind = Some(slave_kind),
-            None => {}
-        }
-    }
-
-    Ok(link_info)
+    parse_link_info(&payload).ok_or(crate::ResponseError::ProtocolParse(
+        GetLinkParseError::UnparsableLinkInfo,
+    ))
 }
 
 pub fn read_link_msg(
