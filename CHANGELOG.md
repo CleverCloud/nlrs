@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `netlink::utils::AnyBitPattern`, an unsafe marker trait for types for which every byte pattern of their size is a valid value. It is implemented for the integer types, arrays of them, and the crate's message headers and attribute structures.
 - `NlSocket::recv_from` receives a datagram and returns the netlink address of its sender.
 - Link dumps parse `IFLA_MASTER` into `LinkAttribute::Master`, the index of the bridge or bond a link is enslaved to.
-- Link dumps parse `IFLA_LINKINFO` into `LinkAttribute::LinkInfo`, which carries the link kind (`IFLA_INFO_KIND`: `bridge`, `tun`, `veth`, ...) and the slave kind (`IFLA_INFO_SLAVE_KIND`).
+- Link dumps parse `IFLA_LINKINFO` into `LinkAttribute::LinkInfo`, which carries the link kind (`IFLA_INFO_KIND`: `bridge`, `tun`, `veth`, ...) and the slave kind (`IFLA_INFO_SLAVE_KIND`). A nested attribute shorter than its header or longer than `IFLA_LINKINFO`, or an empty or non UTF-8 kind, is reported as `GetLinkParseError::UnparsableLinkInfo` instead of panicking.
 - `GetLinkMsgBuilder` gets one link by index or by name (`GetLinkInput`) with a single `RTM_GETLINK` request instead of a full dump.
 - `link::mtu::SetMtuMsgBuilder` sets the mtu of a link (`IFLA_MTU`), like `ip link set dev <iface> mtu <mtu>`.
 - `link::name::SetNameMsgBuilder` renames a link (`IFLA_IFNAME`), like `ip link set dev <iface> name <name>`.
@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `LinkAttribute` (`Master`, `LinkInfo`), `GetLinkParseError` (`UnparsableMaster`, `UnparsableLinkInfo`, `NoLink`), `AddressAttribute` (`Flags`) and `GetAddressParseError` (`UnparsableFlags`) have new variants, so an exhaustive `match` on them needs a new arm. `IFLA_MASTER` and `IFLA_LINKINFO` used to be returned as `LinkAttribute::Other`, and `IFA_FLAGS` as `AddressAttribute::Other`.
 - `AddressDetails` and `RawAddressDetails` have new public fields (`flags`, `scope`), so code building them with a struct literal must set them.
-- `LinkAttribute::Other` and `AddressAttribute::Other` keep the payload of an attribute the crate does not model: they are now `Other(u16, Vec<u8>)` instead of `Other(u16)`, so a caller can read such an attribute itself. Patterns on `Other(t)` must become `Other(t, _)`.
+- `LinkAttribute::Other` and `AddressAttribute::Other` keep the payload of an attribute the crate does not model: they are now `Other(u16, Vec<u8>)` instead of `Other(u16)`, so a caller can read such an attribute itself. Patterns on `Other(t)` must become `Other(t, _)`. Reading that payload requires all of it: an unknown attribute cut short by the end of the stream is now reported where it is read, as `ResponseError::Io` (`UnexpectedEof`), where it used to be skipped and the dump failed on the next message header with `ResponseError::HeaderParse`.
 
 ### ✍️ Changed
 
