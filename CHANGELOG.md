@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Address dumps parse the address flags and scope: `AddressDetails` gains `flags` (the `IFA_FLAGS` attribute when present, `ifa_flags` otherwise, see `address_flags`) and `scope`, `RawAddressDetails` gains the raw `flags` and `scope` of `ifaddrmsg`, and `IFA_FLAGS` is read into `AddressAttribute::Flags`.
 - `netlink::socket::SOCK_CLOEXEC`, exported next to `SOCK_RAW`, to pass to `NlSocket::open_with_flags`.
 - `netlink::socket::SOCK_NONBLOCK` opens a non-blocking netlink socket through `NlSocket::open_with_flags`.
+- `NlSocket::bind_autopid` binds a netlink socket with a port id assigned by the kernel, so several sockets of the same protocol can be bound in one process. The default port id set by `NlSocket::open` is still the process id.
 
 ### ✍️ Changed
 
