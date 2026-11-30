@@ -242,7 +242,9 @@ pub fn read_neighbour_msg(
     len: usize,
 ) -> Result<Neighbour, crate::ResponseError<GetNeighbourParseError>> {
     let ndmsg = NdMsg::read(reader)?;
-    let remaining_bytes = len - NdMsg::SIZE;
+    let remaining_bytes = len
+        .checked_sub(NdMsg::SIZE)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
 
     let family = ndmsg
         .family

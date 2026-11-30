@@ -279,7 +279,9 @@ pub fn read_addr_msg(
     len: usize,
 ) -> Result<RawAddressDetails, crate::ResponseError<GetAddressParseError>> {
     let infos = IfAddrMsg::read(reader)?;
-    let remaining_bytes = len - IfAddrMsg::SIZE;
+    let remaining_bytes = len
+        .checked_sub(IfAddrMsg::SIZE)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
 
     let attributes: Result<Vec<AddressAttribute>, crate::ResponseError<GetAddressParseError>> =
         crate::netlink::attr::NlAttributeIter::new(reader, read_addr_attr, remaining_bytes)

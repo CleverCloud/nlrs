@@ -25,9 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `LinkAttribute` (`Master`, `LinkInfo`), `GetLinkParseError` (`UnparsableMaster`, `UnparsableLinkInfo`, `NoLink`), `AddressAttribute` (`Flags`) and `GetAddressParseError` (`UnparsableFlags`) have new variants, so an exhaustive `match` on them needs a new arm. `IFLA_MASTER` and `IFLA_LINKINFO` used to be returned as `LinkAttribute::Other`, and `IFA_FLAGS` as `AddressAttribute::Other`.
 - `AddressDetails` and `RawAddressDetails` have new public fields (`flags`, `scope`), so code building them with a struct literal must set them.
 - `LinkAttribute::Other` and `AddressAttribute::Other` keep the payload of an attribute the crate does not model: they are now `Other(u16, Vec<u8>)` instead of `Other(u16)`, so a caller can read such an attribute itself. Patterns on `Other(t)` must become `Other(t, _)`. Reading that payload requires all of it: an unknown attribute cut short by the end of the stream is now reported where it is read, as `ResponseError::Io` (`UnexpectedEof`), where it used to be skipped and the dump failed on the next message header with `ResponseError::HeaderParse`.
-
-### ✍️ Changed
-
 - `netlink::utils::transpose_read` now requires `T: AnyBitPattern` instead of `T: Sized`, so it no longer builds a `bool`, an enum or any other type with invalid byte patterns from arbitrary bytes. A downstream type read through it needs an `unsafe impl AnyBitPattern`.
 - `NetnsInnerExecutionError` is now `#[repr(C, u32)]` and its discriminants start at 1.
 - **Behavior change:** `NlSocket::recv`, and so its `Read` implementation, only returns datagrams the kernel sent: a datagram from another netlink port is silently dropped and reading goes on.
@@ -40,6 +37,8 @@ Code that reads datagrams from non-kernel senders, such as `NETLINK_USERSOCK` pe
 - A network namespace callback that exits with code 1 without reporting an error now fails with `NetnsEnterError::ReadingErrorFailed` (`InvalidData`) instead of a made-up socket error. The callback error is no longer rebuilt from unchecked bytes, and the helper no longer copies the error's padding bytes.
 - `NetlinkSocket::receive` and `AsyncNetlinkSocket::receive` drop messages whose sequence number is not the one of the request in the sender buffer, so a stale reply, for instance to a request abandoned after a timeout, is no longer parsed as the answer to the current request.
 - A message another process sends to a netlink socket is no longer parsed as a reply, since only datagrams from the kernel are received.
+- Reply parsing no longer underflows on lengths read from the wire. A message, family header or attribute shorter than its fixed part used to panic in debug builds and wrap to a huge length in release builds; it is now rejected with an `std::io::ErrorKind::InvalidData` error (`NlMsgHeaderParseError::Io`, `ResponseError::Io`, or the `NlAttributeIter` item), and the message or attribute iterator stops there.
+A string attribute with no payload is reported as unparsable, like any other attribute of the wrong size.
 
 ## 0.2.5 - 2026-11-25
 

@@ -550,7 +550,10 @@ pub fn read_string_attr(
     mut len: usize,
 ) -> Result<Option<String>, std::io::Error> {
     // c string end with '\0'
-    len -= 1;
+    len = match len.checked_sub(1) {
+        Some(len) => len,
+        None => return Ok(None),
+    };
     let mut res = Vec::with_capacity(len);
     let mut buf = [0u8; 1024];
 
@@ -611,11 +614,18 @@ impl<'a, R: std::io::Read, O> Iterator for NlAttributeIter<'a, R, O> {
         };
 
         let alignement = nl_attr_align(attribute.len as usize);
-        // TODO safe underflow detection
-        self.remaining_bytes -= alignement;
+        let (Some(remaining_bytes), Some(payload_len)) = (
+            self.remaining_bytes.checked_sub(alignement),
+            attribute.len.checked_sub(NlAttribute::SIZE as u16),
+        ) else {
+            // the attribute overflows its container or is shorter than its own header
+            self.remaining_bytes = 0;
+            return Some(Err(std::io::Error::from(std::io::ErrorKind::InvalidData)));
+        };
+        self.remaining_bytes = remaining_bytes;
 
         let padding = alignement - attribute.len as usize;
-        attribute.len -= NlAttribute::SIZE as u16;
+        attribute.len = payload_len;
 
         let result = (self.attributes_parser)(self.reader, attribute);
 

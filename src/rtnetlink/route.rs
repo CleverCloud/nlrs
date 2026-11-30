@@ -557,7 +557,9 @@ pub fn read_route_msg(
     len: usize,
 ) -> Result<RouteDetails, crate::ResponseError<GetRouteParseError>> {
     let header = RtMsg::read(reader)?;
-    let remaining_bytes = len - RtMsg::SIZE;
+    let remaining_bytes = len
+        .checked_sub(RtMsg::SIZE)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
 
     let attributes: Result<Vec<RouteAttribute>, crate::ResponseError<GetRouteParseError>> =
         crate::netlink::attr::NlAttributeIter::new(reader, read_route_attr, remaining_bytes)

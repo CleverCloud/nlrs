@@ -665,7 +665,9 @@ pub fn read_get_device_response(
     len: usize,
 ) -> Result<Vec<WireguardDeviceAttribute>, crate::ResponseError<GetDeviceParseError>> {
     crate::genetlink::msg::skip_generic_netlink_header(reader)?;
-    let remaining_bytes = len - crate::genetlink::msg::GeNlMsgHeader::SIZE;
+    let remaining_bytes = len
+        .checked_sub(crate::genetlink::msg::GeNlMsgHeader::SIZE)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
 
     crate::netlink::attr::NlAttributeIter::new(reader, read_get_device_attr, remaining_bytes)
         .map(|result| result.map_err(Into::into).and_then(core::convert::identity))

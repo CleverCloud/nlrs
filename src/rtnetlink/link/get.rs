@@ -206,7 +206,9 @@ pub fn read_link_msg(
     len: usize,
 ) -> Result<RawLinkDetails, crate::ResponseError<GetLinkParseError>> {
     let infos = super::IfInfoMsg::read(reader)?;
-    let remaining_bytes = len - super::IfInfoMsg::SIZE;
+    let remaining_bytes = len
+        .checked_sub(super::IfInfoMsg::SIZE)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
 
     let attributes: Result<Vec<super::LinkAttribute>, crate::ResponseError<GetLinkParseError>> =
         crate::netlink::attr::NlAttributeIter::new(reader, read_link_attr, remaining_bytes)
