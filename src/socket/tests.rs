@@ -312,8 +312,11 @@ mod nonblock {
             .expect("build tokio runtime");
         let _guard = runtime.enter();
 
-        let socket =
-            NetlinkSocket::new_vectored(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
+        // an unbound socket is enough to check the descriptor flags; binding would
+        // claim the process id as port id and collide with other tests binding it
+        let socket = NetlinkSocket::vectored_from_socket(
+            NlSocket::open_with_flags(NlSocketType::NETLINK_ROUTE, 0).expect("open netlink socket"),
+        );
         assert!(!is_nonblocking(socket.socket.fd));
 
         let socket = AsyncNetlinkSocket::new(socket).expect("register netlink socket");
