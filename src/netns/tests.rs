@@ -173,7 +173,7 @@ fn execution_rejects_out_of_range_discriminant() {
     let child = spawn_child("exit 1");
     let status = wait_for_child(child_pid(&child));
     let mut shared = [0u8; NetnsInnerExecutionError::SIZE];
-    shared[..4].copy_from_slice(&11u32.to_ne_bytes());
+    shared[..4].copy_from_slice(&(INNER_EXECUTION_ERROR_LAST_TAG + 1).to_ne_bytes());
     let result = unsafe { execution_result(status, shared.as_ptr()) };
     assert!(
         matches!(&result, Err(NetnsEnterError::ReadingErrorFailed(error))
@@ -423,4 +423,49 @@ fn execution_rejects_callback_exiting_with_one() {
             "got {result:?}"
         );
     }
+}
+
+#[test]
+fn dump_interrupted_survives_the_helper_error_round_trip() {
+    let inner = NetnsInnerExecutionError::from(NetnsExecutionError::<()>::ResponseError(
+        crate::ResponseError::HeaderParse(
+            crate::netlink::msg::NlMsgHeaderParseError::DumpInterrupted,
+        ),
+    ));
+    assert!(matches!(
+        NetnsExecutionError::<()>::from(inner),
+        NetnsExecutionError::ResponseError(crate::ResponseError::HeaderParse(
+            crate::netlink::msg::NlMsgHeaderParseError::DumpInterrupted
+        ))
+    ));
+}
+
+#[test]
+fn execution_reads_dump_interrupted_written_by_helper() {
+    let child = spawn_child("exit 1");
+    let status = wait_for_child(child_pid(&child));
+    let mut shared = vec![0u8; NetnsInnerExecutionError::SIZE];
+    let inner_error: NetnsInnerExecutionError =
+        NetnsExecutionError::<()>::ResponseError(crate::ResponseError::HeaderParse(
+            crate::netlink::msg::NlMsgHeaderParseError::DumpInterrupted,
+        ))
+        .into();
+    unsafe {
+        shared
+            .as_mut_ptr()
+            .cast::<NetnsInnerExecutionError>()
+            .write_unaligned(inner_error)
+    };
+    let result = unsafe { execution_result(status, shared.as_ptr()) };
+    assert!(
+        matches!(
+            &result,
+            Ok(Err(NetnsExecutionError::ResponseError(
+                crate::ResponseError::HeaderParse(
+                    crate::netlink::msg::NlMsgHeaderParseError::DumpInterrupted
+                )
+            )))
+        ),
+        "got {result:?}"
+    );
 }

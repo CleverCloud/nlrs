@@ -117,6 +117,12 @@ pub enum NlMsgHeaderParseError {
     Io(std::io::Error),
     Netlink(i32),
     DataLoss,
+    /// the kernel set `NLM_F_DUMP_INTR` on a dump reply: the dumped objects
+    /// changed while the dump was running, so the result is inconsistent.
+    ///
+    /// The messages already returned must be discarded. This error is
+    /// retryable: send the same dump request again.
+    DumpInterrupted,
 }
 
 impl core::fmt::Display for NlMsgHeaderParseError {
@@ -140,6 +146,12 @@ impl core::fmt::Display for NlMsgHeaderParseError {
             }
             NlMsgHeaderParseError::DataLoss => {
                 write!(f, "netlink socket returned a data loss error")
+            }
+            NlMsgHeaderParseError::DumpInterrupted => {
+                write!(
+                    f,
+                    "netlink dump was interrupted and is inconsistent, retry it"
+                )
             }
         }
     }
@@ -177,6 +189,12 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
                     Ok(h) => h,
                     Err(err) => return Some(Err(err)),
                 };
+            // checked on every message, NLMSG_NOOP included: the flag states
+            // that the whole dump is inconsistent, whatever message carries it
+            if header.flags & flags::NLM_F_DUMP_INTR != 0 {
+                self.has_parsed_error = true;
+                return Some(Err(NlMsgHeaderParseError::DumpInterrupted));
+            }
             return match header.parse_type() {
                 Err(_) => {
                     let Some(payload_len) = (header.len as usize).checked_sub(NlMsgHeader::SIZE)
@@ -334,21 +352,29 @@ mod tests {
     use super::*;
     use std::io::Read;
 
-    /// a netlink message whose header declares `len`, followed by `payload`
-    fn message_with_len(r#type: u16, len: u32, payload: &[u8]) -> Vec<u8> {
+    const RTM_NEWLINK: u16 = 16;
+
+    /// a netlink message whose header declares `len` and `flags`, followed by `payload`
+    fn message_with_len(r#type: u16, flags: u16, len: u32, payload: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&len.to_ne_bytes());
         bytes.extend_from_slice(&r#type.to_ne_bytes());
-        bytes.extend_from_slice(&0u16.to_ne_bytes()); // flags
+        bytes.extend_from_slice(&flags.to_ne_bytes());
         bytes.extend_from_slice(&0u32.to_ne_bytes()); // seq
         bytes.extend_from_slice(&0u32.to_ne_bytes()); // pid
         bytes.extend_from_slice(payload);
         bytes
     }
 
-    /// a well-formed netlink message carrying `payload`
+    /// a well-formed netlink message carrying `flags` and `payload`
+    fn flagged_message(r#type: u16, flags: u16, payload: &[u8]) -> Vec<u8> {
+        let len = (NlMsgHeader::SIZE + payload.len()) as u32;
+        message_with_len(r#type, flags, len, payload)
+    }
+
+    /// a well-formed netlink message carrying `payload`, without flags
     fn message(r#type: u16, payload: &[u8]) -> Vec<u8> {
-        message_with_len(r#type, (NlMsgHeader::SIZE + payload.len()) as u32, payload)
+        flagged_message(r#type, 0, payload)
     }
 
     /// an NLMSG_ERROR message carrying `error` and a zeroed copy of the request header
@@ -443,7 +469,7 @@ mod tests {
 
     #[test]
     fn noop_shorter_than_header_is_invalid_data() {
-        let bytes = message_with_len(types::NLMSG_NOOP, NlMsgHeader::SIZE as u32 - 1, &[]);
+        let bytes = message_with_len(types::NLMSG_NOOP, 0, NlMsgHeader::SIZE as u32 - 1, &[]);
 
         let mut reader = bytes.as_slice();
         let reply = NlMsgIter::new(&mut reader, read_payload).next();
@@ -464,6 +490,90 @@ mod tests {
             reply,
             Some(Err(NlMsgHeaderParseError::Io(ref error)))
                 if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn consistent_dump_is_complete() {
+        let bytes = [
+            flagged_message(RTM_NEWLINK, flags::NLM_F_MULTI, &[1; 4]),
+            flagged_message(RTM_NEWLINK, flags::NLM_F_MULTI, &[2; 4]),
+            flagged_message(types::NLMSG_DONE, flags::NLM_F_MULTI, &[0; 4]),
+        ]
+        .concat();
+
+        let items = parse(&bytes);
+        assert_eq!(items.len(), 2);
+        assert!(matches!(&items[0], Ok(payload) if payload == &[1; 4]));
+        assert!(matches!(&items[1], Ok(payload) if payload == &[2; 4]));
+    }
+
+    #[test]
+    fn dump_intr_on_a_data_message_is_reported() {
+        let bytes = [
+            flagged_message(RTM_NEWLINK, flags::NLM_F_MULTI, &[1; 4]),
+            flagged_message(
+                RTM_NEWLINK,
+                flags::NLM_F_MULTI | flags::NLM_F_DUMP_INTR,
+                &[2; 4],
+            ),
+            flagged_message(RTM_NEWLINK, flags::NLM_F_MULTI, &[3; 4]),
+            flagged_message(types::NLMSG_DONE, flags::NLM_F_MULTI, &[0; 4]),
+        ]
+        .concat();
+
+        let items = parse(&bytes);
+        assert_eq!(items.len(), 2, "iteration must stop after the error");
+        assert!(matches!(&items[0], Ok(payload) if payload == &[1; 4]));
+        assert!(matches!(
+            items[1],
+            Err(NlMsgHeaderParseError::DumpInterrupted)
+        ));
+    }
+
+    #[test]
+    fn dump_intr_on_done_is_reported() {
+        let bytes = [
+            flagged_message(RTM_NEWLINK, flags::NLM_F_MULTI, &[1; 4]),
+            flagged_message(RTM_NEWLINK, flags::NLM_F_MULTI, &[2; 4]),
+            flagged_message(
+                types::NLMSG_DONE,
+                flags::NLM_F_MULTI | flags::NLM_F_DUMP_INTR,
+                &[0; 4],
+            ),
+        ]
+        .concat();
+
+        let items = parse(&bytes);
+        assert_eq!(items.len(), 3);
+        assert!(matches!(&items[0], Ok(payload) if payload == &[1; 4]));
+        assert!(matches!(&items[1], Ok(payload) if payload == &[2; 4]));
+        assert!(matches!(
+            items[2],
+            Err(NlMsgHeaderParseError::DumpInterrupted)
+        ));
+    }
+
+    #[test]
+    fn dump_intr_on_a_noop_is_reported() {
+        let bytes = [
+            flagged_message(RTM_NEWLINK, flags::NLM_F_MULTI, &[1; 4]),
+            flagged_message(
+                types::NLMSG_NOOP,
+                flags::NLM_F_MULTI | flags::NLM_F_DUMP_INTR,
+                &[],
+            ),
+            flagged_message(RTM_NEWLINK, flags::NLM_F_MULTI, &[2; 4]),
+            flagged_message(types::NLMSG_DONE, flags::NLM_F_MULTI, &[0; 4]),
+        ]
+        .concat();
+
+        let items = parse(&bytes);
+        assert_eq!(items.len(), 2, "iteration must stop after the error");
+        assert!(matches!(&items[0], Ok(payload) if payload == &[1; 4]));
+        assert!(matches!(
+            items[1],
+            Err(NlMsgHeaderParseError::DumpInterrupted)
         ));
     }
 }

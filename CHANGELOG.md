@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Behavior change:** `NlSocket::recv`, and so its `Read` implementation, only returns datagrams the kernel sent: a datagram from another netlink port is silently dropped and reading goes on.
 Code that reads datagrams from non-kernel senders, such as `NETLINK_USERSOCK` peers or udev events on `NETLINK_KOBJECT_UEVENT` multicast group 2, no longer receives them through `recv` or `Read` and must use `NlSocket::recv_from`.
 - **Behaviour change:** `NlSocket::open` now opens the socket with `SOCK_CLOEXEC`, so `NlSocket::new` and `NetlinkSocket::new_vectored` sockets are no longer inherited by programs started with `exec` (`Command::spawn`, ...). A forked child that does not `exec` still holds a copy. Call `NlSocket::open_with_flags(bus, 0)` to keep an inheritable descriptor; `open_with_flags` itself is unchanged.
+- `NlMsgHeaderParseError` gains the `DumpInterrupted` variant, and `NetnsInnerExecutionError` gains `ResponseErrorHeaderParseDumpInterrupted` to carry it out of a network namespace. Code matching either enum exhaustively must handle the new variant.
 
 ### ⛑️ Fixed
 
@@ -46,6 +47,7 @@ A string attribute with no payload is reported as unparsable, like any other att
 - `NlSocket` now closes descriptor 0 on `close()` and on drop. It used 0 as its "already closed" marker, so a socket opened in a process whose stdin was closed was never closed; the marker is now `-1`.
 - `AsyncNetlinkSocket::new` sets `O_NONBLOCK` on the socket before registering it with tokio.
 A socket opened with `NlSocket::open` or `NetlinkSocket::new_vectored` is blocking, and a `recv` on it blocked the runtime worker instead of returning `WouldBlock`.
+- Parsing a reply that carries `NLM_F_DUMP_INTR` now returns `NlMsgHeaderParseError::DumpInterrupted` and stops, instead of returning an interrupted, inconsistent dump as complete. The error is retryable: discard what was read and send the dump request again.
 
 ## 0.2.5 - 2026-11-25
 
