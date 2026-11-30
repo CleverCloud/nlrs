@@ -84,7 +84,8 @@ pub enum GeNetlinkAttribute {
     MaxAttributes(u32),
     // TODO parse ops
     AttributeOps,
-    Other(u16),
+    /// an attribute this crate does not model: its type and its payload, without padding
+    Other(u16, Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -147,10 +148,9 @@ pub fn read_family_resolution_attr(
             Ok(GeNetlinkAttribute::AttributeOps)
         }
 
-        other => {
-            crate::netlink::utils::skip_n_bytes(reader, attribute.len as usize)?;
-            Ok(GeNetlinkAttribute::Other(other))
-        }
+        other => crate::netlink::attr::read_vec_attr(reader, attribute.len as usize)
+            .map_err(crate::ResponseError::from)
+            .map(|payload| GeNetlinkAttribute::Other(other, payload)),
     }
 }
 
@@ -255,4 +255,34 @@ pub fn skip_generic_netlink_header(reader: &mut impl std::io::Read) -> Result<()
     let mut sink = [0u8; GeNlMsgHeader::SIZE];
 
     reader.read_exact(&mut sink)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netlink::attr::{write_slice_attr, write_u16_attr, write_u32_attr};
+
+    #[test]
+    fn family_resolution_keeps_unknown_attribute_payload() {
+        let mut bytes = Vec::new();
+        GeNlMsgHeader::new(0, 0).write(&mut bytes).unwrap();
+        write_u16_attr(&mut bytes, attributes::CTRL_ATTR_FAMILY_ID, 0x20).unwrap();
+        // 5 bytes payload, padded to 8 on the wire
+        write_slice_attr(&mut bytes, 0x7ff0, &[1, 2, 3, 4, 5]).unwrap();
+        write_u32_attr(&mut bytes, attributes::CTRL_ATTR_VERSION, 2).unwrap();
+
+        let family = read_family_resolution(&mut bytes.as_slice(), bytes.len())
+            .expect("family resolution should parse");
+        assert!(
+            matches!(
+                family.as_slice(),
+                [
+                    GeNetlinkAttribute::FamilyId(0x20),
+                    GeNetlinkAttribute::Other(0x7ff0, payload),
+                    GeNetlinkAttribute::FamilyVersion(2),
+                ] if *payload == [1, 2, 3, 4, 5]
+            ),
+            "attributes: {family:?}"
+        );
+    }
 }

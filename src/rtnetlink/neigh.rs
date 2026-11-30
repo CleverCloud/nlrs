@@ -170,7 +170,8 @@ pub enum NeighbourAttribute {
     LinkLocalAddress([u8; 6]),
     CacheInfo(NeighbourCacheInfo),
     Probes(u32),
-    Other(u16),
+    /// an attribute this crate does not model: its type and its payload, without padding
+    Other(u16, Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -230,10 +231,9 @@ pub fn read_neighbour_attr(
         )
         .map(NeighbourAttribute::Probes),
 
-        other => {
-            crate::netlink::utils::skip_n_bytes(reader, attribute.len as usize)?;
-            Ok(NeighbourAttribute::Other(other))
-        }
+        other => crate::netlink::attr::read_vec_attr(reader, attribute.len as usize)
+            .map_err(crate::ResponseError::from)
+            .map(|payload| NeighbourAttribute::Other(other, payload)),
     }
 }
 
@@ -432,5 +432,55 @@ impl<'a, Buffer: std::io::Write> MessageBuilder<'a> for AddNeighMsgBuilder<'a, B
     ) -> Result<Self::Output, crate::ResponseError<Self::ParseError>> {
         crate::netlink::msg::validate_ack(reader)
             .map_err(crate::ResponseError::<Self::ParseError>::HeaderParse)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netlink::attr::{write_slice_attr, write_u32_attr};
+
+    #[test]
+    fn neighbour_keeps_unknown_attribute_payload() {
+        let mut attributes = Vec::new();
+        write_u32_attr(&mut attributes, neighbour_attributes::NDA_PROBES, 3).unwrap();
+        // 5 bytes payload, padded to 8 on the wire
+        write_slice_attr(&mut attributes, 0x7ff0, &[1, 2, 3, 4, 5]).unwrap();
+        write_slice_attr(
+            &mut attributes,
+            neighbour_attributes::NDA_LLADDR,
+            &[2, 0, 0, 0, 0, 1],
+        )
+        .unwrap();
+
+        let mut bytes = Vec::new();
+        NdMsg::new_with_family(super::super::IpFamily::AF_INET)
+            .write(&mut bytes)
+            .unwrap();
+        bytes.extend_from_slice(&attributes);
+
+        let neighbour =
+            read_neighbour_msg(&mut bytes.as_slice(), bytes.len()).expect("neighbour should parse");
+        let others: Vec<(u16, &[u8])> = neighbour
+            .attributes
+            .iter()
+            .filter_map(|a| match a {
+                NeighbourAttribute::Other(r#type, payload) => Some((*r#type, payload.as_slice())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(others, [(0x7ff0, &[1, 2, 3, 4, 5][..])]);
+        assert!(
+            matches!(
+                neighbour.attributes.as_slice(),
+                [
+                    NeighbourAttribute::Probes(3),
+                    NeighbourAttribute::Other(..),
+                    NeighbourAttribute::LinkLocalAddress([2, 0, 0, 0, 0, 1]),
+                ]
+            ),
+            "attributes: {:?}",
+            neighbour.attributes
+        );
     }
 }

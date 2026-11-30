@@ -25,9 +25,14 @@ pub enum GetInfoParseError {
 
 #[derive(Debug)]
 pub enum GetInfoAttribute {
-    Version { major: u8, minor: u8, patch: u8 },
+    Version {
+        major: u8,
+        minor: u8,
+        patch: u8,
+    },
     ConnectionTableSize(u32),
-    Other(u16),
+    /// an attribute this crate does not model: its type and its payload, without padding
+    Other(u16, Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -73,10 +78,9 @@ pub fn read_get_info_attr(
         )
         .map(GetInfoAttribute::ConnectionTableSize),
 
-        other => {
-            crate::netlink::utils::skip_n_bytes(reader, attribute.len as usize)?;
-            Ok(GetInfoAttribute::Other(other))
-        }
+        other => crate::netlink::attr::read_vec_attr(reader, attribute.len as usize)
+            .map_err(crate::ResponseError::from)
+            .map(|payload| GetInfoAttribute::Other(other, payload)),
     }
 }
 
@@ -188,5 +192,46 @@ impl<'a, Buffer: std::io::Write> GenericMessageBuilder<'a> for GetInfoMessageBui
             version_patch,
             connection_table_size,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netlink::attr::{write_slice_attr, write_u32_attr};
+
+    #[test]
+    fn info_keeps_unknown_attribute_payload() {
+        let mut bytes = Vec::new();
+        crate::genetlink::msg::GeNlMsgHeader::new(0, 0)
+            .write(&mut bytes)
+            .unwrap();
+        write_slice_attr(
+            &mut bytes,
+            attributes::IPVS_INFO_ATTR_VERSION,
+            &[1, 2, 3, 0],
+        )
+        .unwrap();
+        // 5 bytes payload, padded to 8 on the wire
+        write_slice_attr(&mut bytes, 0x7ff0, &[1, 2, 3, 4, 5]).unwrap();
+        write_u32_attr(&mut bytes, attributes::IPVS_INFO_ATTR_CONN_TAB_SIZE, 4096).unwrap();
+
+        let infos =
+            read_get_info_response(&mut bytes.as_slice(), bytes.len()).expect("info should parse");
+        assert!(
+            matches!(
+                infos.as_slice(),
+                [
+                    GetInfoAttribute::Version {
+                        major: 1,
+                        minor: 2,
+                        patch: 3
+                    },
+                    GetInfoAttribute::Other(0x7ff0, payload),
+                    GetInfoAttribute::ConnectionTableSize(4096),
+                ] if *payload == [1, 2, 3, 4, 5]
+            ),
+            "attributes: {infos:?}"
+        );
     }
 }
