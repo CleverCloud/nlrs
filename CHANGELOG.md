@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `link::name::SetNameMsgBuilder` renames a link (`IFLA_IFNAME`), like `ip link set dev <iface> name <name>`.
 - `link::netns::SetNetnsMsgBuilder` moves an existing link to another network namespace (`IFLA_NET_NS_FD`), like `ip link set dev <iface> netns <name>`. `IFLA_NET_NS_FD` was only usable when creating a veth.
 - `AddAddressMsgBuilder::set_mask` and `DelAddressMsgBuilder::set_mask` set the prefix length without `unsafe`: they return `InvalidPrefixLength` for a prefix above 32 (ipv4) or 128 (ipv6) and leave the mask unchanged.
+- Address dumps parse the address flags and scope: `AddressDetails` gains `flags` (the `IFA_FLAGS` attribute when present, `ifa_flags` otherwise, see `address_flags`) and `scope`, `RawAddressDetails` gains the raw `flags` and `scope` of `ifaddrmsg`, and `IFA_FLAGS` is read into `AddressAttribute::Flags`.
+
+### ✍️ Changed
+
+- `AddressDetails` and `RawAddressDetails` have new public fields (`flags`, `scope`), so code building them with a struct literal must set them.
 
 ### ✍️ Changed
 

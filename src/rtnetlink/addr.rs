@@ -120,12 +120,31 @@ pub mod address_attributes {
     pub const IFA_PROTO: u16 = 11;
 }
 
+/// address flags, in `ifa_flags` (low 8 bits) and in the `IFA_FLAGS` attribute
+pub mod address_flags {
+    pub const IFA_F_SECONDARY: u32 = 0x01;
+    pub const IFA_F_TEMPORARY: u32 = IFA_F_SECONDARY;
+    pub const IFA_F_NODAD: u32 = 0x02;
+    pub const IFA_F_OPTIMISTIC: u32 = 0x04;
+    pub const IFA_F_DADFAILED: u32 = 0x08;
+    pub const IFA_F_HOMEADDRESS: u32 = 0x10;
+    pub const IFA_F_DEPRECATED: u32 = 0x20;
+    pub const IFA_F_TENTATIVE: u32 = 0x40;
+    pub const IFA_F_PERMANENT: u32 = 0x80;
+    pub const IFA_F_MANAGETEMPADDR: u32 = 0x100;
+    pub const IFA_F_NOPREFIXROUTE: u32 = 0x200;
+    pub const IFA_F_MCAUTOJOIN: u32 = 0x400;
+    pub const IFA_F_STABLE_PRIVACY: u32 = 0x800;
+}
+
 #[derive(Debug)]
 pub enum AddressAttribute {
     Address(std::net::IpAddr),
     Local(std::net::IpAddr),
     Label(String),
     Broadcast(std::net::IpAddr),
+    /// `IFA_FLAGS`: every address flag, see [`address_flags`]
+    Flags(u32),
     Other(u16),
 }
 
@@ -135,6 +154,7 @@ pub enum GetAddressParseError {
     UnparsableLocal,
     UnparsableLabel,
     UnparsableBroadcast,
+    UnparsableFlags,
     NoAddress,
 }
 
@@ -142,6 +162,10 @@ pub enum GetAddressParseError {
 pub struct RawAddressDetails {
     pub interface_index: u32,
     pub mask: u8,
+    /// `ifa_flags`, only the low 8 bits of the flags, see [`AddressAttribute::Flags`]
+    pub flags: u8,
+    /// `ifa_scope`, see [`super::route::route_scopes`]
+    pub scope: u8,
     pub attributes: Vec<AddressAttribute>,
 }
 
@@ -149,6 +173,11 @@ pub struct RawAddressDetails {
 pub struct AddressDetails {
     pub interface_index: u32,
     pub ip_address: std::net::IpAddr,
+    /// address flags, see [`address_flags`]: the `IFA_FLAGS` attribute when present, `ifa_flags`
+    /// otherwise
+    pub flags: u32,
+    /// address scope, see [`super::route::route_scopes`]
+    pub scope: u8,
     pub attributes: Vec<AddressAttribute>,
 }
 
@@ -158,11 +187,13 @@ impl TryFrom<RawAddressDetails> for AddressDetails {
     fn try_from(value: RawAddressDetails) -> Result<Self, Self::Error> {
         let mut local_ip_address: Option<std::net::IpAddr> = None;
         let mut ip_address: Option<std::net::IpAddr> = None;
+        let mut flags = u32::from(value.flags);
 
         for attribute in value.attributes.iter() {
             match attribute {
                 AddressAttribute::Address(ip_addr) => ip_address = Some(*ip_addr),
                 AddressAttribute::Local(ip_addr) => local_ip_address = Some(*ip_addr),
+                AddressAttribute::Flags(all_flags) => flags = *all_flags,
                 _ => {}
             }
         }
@@ -171,6 +202,8 @@ impl TryFrom<RawAddressDetails> for AddressDetails {
             interface_index: value.interface_index,
             ip_address: local_ip_address
                 .unwrap_or(ip_address.ok_or(GetAddressParseError::NoAddress)?),
+            flags,
+            scope: value.scope,
             attributes: value.attributes,
         })
     }
@@ -213,6 +246,14 @@ pub fn read_addr_attr(
         )
         .map(AddressAttribute::Broadcast),
 
+        address_attributes::IFA_FLAGS => crate::netlink::attr::recover_read(
+            reader,
+            attribute.len as usize,
+            crate::netlink::attr::read_u32_attr,
+            crate::ResponseError::ProtocolParse(GetAddressParseError::UnparsableFlags),
+        )
+        .map(AddressAttribute::Flags),
+
         other => {
             crate::netlink::utils::skip_n_bytes(reader, attribute.len as usize)?;
             Ok(AddressAttribute::Other(other))
@@ -224,7 +265,6 @@ pub fn read_addr_msg(
     reader: &mut impl std::io::Read,
     len: usize,
 ) -> Result<RawAddressDetails, crate::ResponseError<GetAddressParseError>> {
-    // TODO parse flags and scope
     let infos = IfAddrMsg::read(reader)?;
     let remaining_bytes = len - IfAddrMsg::SIZE;
 
@@ -236,6 +276,8 @@ pub fn read_addr_msg(
     Ok(RawAddressDetails {
         interface_index: infos.ifa_index,
         mask: infos.ifa_prefixlen,
+        flags: infos.ifa_flags,
+        scope: infos.ifa_scope,
         attributes: attributes?,
     })
 }
@@ -596,6 +638,94 @@ mod tests {
             NlMsgHeader::new_with_seq_and_pid(1, 0),
             AddressInput::new(ip_address, 2),
         )
+    }
+
+    /// one `RTM_NEWADDR` message of a dump, carrying the given attribute bytes
+    fn address_message(if_addr_msg: IfAddrMsg, attributes: &[u8]) -> Vec<u8> {
+        let mut header = NlMsgHeader::new_with_seq_and_pid(1, 0);
+        header.r#type = RTM_NEWADDR;
+        header.flags = crate::netlink::msg::flags::NLM_F_MULTI;
+        header.set_playload_length(IfAddrMsg::SIZE + attributes.len());
+
+        let mut bytes = Vec::new();
+        header.write(&mut bytes).unwrap();
+        if_addr_msg.write(&mut bytes).unwrap();
+        bytes.extend_from_slice(attributes);
+        bytes
+    }
+
+    #[test]
+    fn dump_reads_flags_and_scope() {
+        use crate::netlink::attr::{write_ip_address_attr, write_u32_attr};
+        use crate::rtnetlink::route::route_scopes::{RT_SCOPE_HOST, RT_SCOPE_LINK};
+
+        let v6 = std::net::IpAddr::from([0xfe80, 0, 0, 0, 0, 0, 0, 1]);
+        let v4 = std::net::IpAddr::from([127, 0, 0, 1]);
+
+        // ipv6 link-local address: IFA_FLAGS carries flags above the 8 bits of ifa_flags
+        let mut attributes = Vec::new();
+        write_ip_address_attr(&mut attributes, address_attributes::IFA_ADDRESS, &v6).unwrap();
+        write_u32_attr(
+            &mut attributes,
+            address_attributes::IFA_FLAGS,
+            address_flags::IFA_F_PERMANENT | address_flags::IFA_F_NOPREFIXROUTE,
+        )
+        .unwrap();
+        let mut bytes = address_message(
+            IfAddrMsg {
+                ifa_family: super::super::IpFamily::AF_INET6 as u8,
+                ifa_prefixlen: 64,
+                ifa_flags: address_flags::IFA_F_PERMANENT as u8,
+                ifa_scope: RT_SCOPE_LINK,
+                ifa_index: 2,
+            },
+            &attributes,
+        );
+
+        // ipv4 loopback address without IFA_FLAGS: ifa_flags is used
+        let mut attributes = Vec::new();
+        write_ip_address_attr(&mut attributes, address_attributes::IFA_ADDRESS, &v4).unwrap();
+        write_ip_address_attr(&mut attributes, address_attributes::IFA_LOCAL, &v4).unwrap();
+        bytes.extend(address_message(
+            IfAddrMsg {
+                ifa_family: super::super::IpFamily::AF_INET as u8,
+                ifa_prefixlen: 8,
+                ifa_flags: address_flags::IFA_F_PERMANENT as u8,
+                ifa_scope: RT_SCOPE_HOST,
+                ifa_index: 1,
+            },
+            &attributes,
+        ));
+
+        // NLMSG_DONE
+        let mut header = NlMsgHeader::new_with_seq_and_pid(1, 0);
+        header.r#type = crate::netlink::msg::types::NLMSG_DONE;
+        header.flags = crate::netlink::msg::flags::NLM_F_MULTI;
+        header.set_playload_length(4);
+        header.write(&mut bytes).unwrap();
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+
+        let addresses = <GetAllAddressMsgBuilder<'_, Vec<u8>> as MessageBuilder>::parse_response(
+            &mut &bytes[..],
+        )
+        .expect("dump should parse");
+
+        assert_eq!(addresses.len(), 2);
+        assert_eq!(addresses[0].ip_address, v6);
+        assert_eq!(
+            (addresses[0].flags, addresses[0].scope),
+            (
+                address_flags::IFA_F_PERMANENT | address_flags::IFA_F_NOPREFIXROUTE,
+                RT_SCOPE_LINK
+            ),
+            "attributes: {:?}",
+            addresses[0].attributes
+        );
+        assert_eq!(addresses[1].ip_address, v4);
+        assert_eq!(
+            (addresses[1].flags, addresses[1].scope),
+            (address_flags::IFA_F_PERMANENT, RT_SCOPE_HOST)
+        );
     }
 
     #[test]
