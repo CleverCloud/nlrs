@@ -719,7 +719,7 @@ mod tests {
             matches!(
                 result,
                 Err(crate::ResponseError::HeaderParse(
-                    crate::netlink::msg::NlMsgHeaderParseError::Netlink(19)
+                    crate::netlink::msg::NlMsgHeaderParseError::Netlink(19, _)
                 ))
             ),
             "got {result:?}"

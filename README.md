@@ -13,6 +13,7 @@ Netlink is a powerful protocol in Linux, commonly used for tasks such as managin
 ## Features
 
 - Netlink and Generic Netlink helper to implement protocols
+- Kernel error messages (extended acknowledgements) on failed requests
 - Rtnetlink protocols 
 - Ipvs protocol
 - Async requests with tokio

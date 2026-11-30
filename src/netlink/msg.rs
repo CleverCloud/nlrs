@@ -112,10 +112,23 @@ impl NlMsgHeader {
 
 pub const NLMSG_MIN_TYPE: u16 = 0x10;
 
+/// extended acknowledgement sent by the kernel with an error (`NETLINK_EXT_ACK`)
+///
+/// every field is `None` when the kernel did not send it, for instance when the
+/// socket option is not supported or the subsystem did not describe the error
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NlExtAck {
+    /// human readable error message (`NLMSGERR_ATTR_MSG`), e.g. "Unknown device type"
+    pub message: Option<String>,
+    /// offset in bytes of the invalid attribute in the request, header included (`NLMSGERR_ATTR_OFFS`)
+    pub offset: Option<u32>,
+}
+
 #[derive(Debug)]
 pub enum NlMsgHeaderParseError {
     Io(std::io::Error),
-    Netlink(i32),
+    /// error returned by the kernel: positive errno and extended acknowledgement
+    Netlink(i32, NlExtAck),
     DataLoss,
     /// the kernel set `NLM_F_DUMP_INTR` on a dump reply: the dumped objects
     /// changed while the dump was running, so the result is inconsistent.
@@ -135,14 +148,24 @@ impl core::fmt::Display for NlMsgHeaderParseError {
                 )
             }
             #[cfg(target_os = "linux")]
-            NlMsgHeaderParseError::Netlink(error) => write!(
-                f,
-                "netlink socket returned an error: {}",
-                std::io::Error::from_raw_os_error(*error)
-            ),
+            NlMsgHeaderParseError::Netlink(error, ext_ack) => {
+                write!(
+                    f,
+                    "netlink socket returned an error: {}",
+                    std::io::Error::from_raw_os_error(*error)
+                )?;
+                if let Some(message) = &ext_ack.message {
+                    write!(f, ": {message}")?;
+                }
+                Ok(())
+            }
             #[cfg(not(target_os = "linux"))]
-            NlMsgHeaderParseError::Netlink(error) => {
-                write!(f, "netlink returned an error: {error}")
+            NlMsgHeaderParseError::Netlink(error, ext_ack) => {
+                write!(f, "netlink returned an error: {error}")?;
+                if let Some(message) = &ext_ack.message {
+                    write!(f, ": {message}")?;
+                }
+                Ok(())
             }
             NlMsgHeaderParseError::DataLoss => {
                 write!(f, "netlink socket returned a data loss error")
@@ -209,35 +232,26 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
                 Ok(NlMsgHeaderType::NlmsgDone) => None,
                 Ok(NlMsgHeaderType::NlmsgOverrun) => Some(Err(NlMsgHeaderParseError::DataLoss)),
                 Ok(NlMsgHeaderType::NlmsgError) => {
-                    // payload is a 4 bytes error code followed by the bytes skipped below
-                    let Some(remaining_bytes) =
-                        (header.len as usize).checked_sub(NlMsgHeader::SIZE + 4)
-                    else {
+                    // payload is a 4 bytes error code followed by the echoed request
+                    // and the extended acknowledgement, read by read_error_payload
+                    if (header.len as usize)
+                        .checked_sub(NlMsgHeader::SIZE + 4)
+                        .is_none()
+                    {
                         self.has_parsed_error = true;
                         return Some(Err(NlMsgHeaderParseError::Io(std::io::Error::from(
                             std::io::ErrorKind::InvalidData,
                         ))));
+                    }
+
+                    let (err, ext_ack) = match read_error_payload(self.reader, &header) {
+                        Ok(error) => error,
+                        Err(err) => return Some(Err(NlMsgHeaderParseError::Io(err))),
                     };
-
-                    let mut err = [0u8; 4];
-                    if let Err(err) = self
-                        .reader
-                        .read(&mut err)
-                        .map_err(NlMsgHeaderParseError::Io)
-                    {
-                        return Some(Err(err));
-                    }
-                    let err = i32::from_le_bytes(err);
-
-                    if let Err(err) = super::utils::skip_n_bytes(self.reader, remaining_bytes)
-                        .map_err(NlMsgHeaderParseError::Io)
-                    {
-                        return Some(Err(err));
-                    }
 
                     if err != 0 {
                         self.has_parsed_error = true;
-                        Some(Err(NlMsgHeaderParseError::Netlink(-err)))
+                        Some(Err(NlMsgHeaderParseError::Netlink(-err, ext_ack)))
                     } else {
                         // ACK message
                         None
@@ -264,6 +278,97 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
             };
         }
     }
+}
+
+/// read the payload of an `NLMSG_ERROR` message: the error code and the extended acknowledgement
+fn read_error_payload(
+    reader: &mut impl std::io::Read,
+    header: &NlMsgHeader,
+) -> Result<(i32, NlExtAck), std::io::Error> {
+    let payload_len = (header.len as usize)
+        .checked_sub(NlMsgHeader::SIZE)
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    let mut payload = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(reader, payload_len as u64),
+        &mut payload,
+    )?;
+
+    let err: [u8; 4] = payload
+        .get(..4)
+        .and_then(|err| err.try_into().ok())
+        .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+
+    Ok((
+        i32::from_le_bytes(err),
+        parse_ext_ack(header.flags, &payload),
+    ))
+}
+
+/// parse the extended acknowledgement attributes following `struct nlmsgerr`
+///
+/// `payload` is the whole `NLMSG_ERROR` payload: the error code, the request header,
+/// the request payload unless `NLM_F_CAPPED` is set, then the attributes if `NLM_F_ACK_TLVS` is set
+fn parse_ext_ack(msg_flags: u16, payload: &[u8]) -> NlExtAck {
+    const NLMSGERR_ATTR_MSG: u16 = 1;
+    const NLMSGERR_ATTR_OFFS: u16 = 2;
+
+    let mut ext_ack = NlExtAck::default();
+    if msg_flags & flags::NLM_F_ACK_TLVS == 0 {
+        return ext_ack;
+    }
+
+    let request_len = if msg_flags & flags::NLM_F_CAPPED != 0 {
+        Some(NlMsgHeader::SIZE)
+    } else {
+        // length of the request as echoed in the request header
+        payload
+            .get(4..8)
+            .and_then(|len| len.try_into().ok())
+            .map(|len| u32::from_ne_bytes(len) as usize)
+    };
+    let mut attrs = match request_len
+        .and_then(|len| len.checked_add(4 + super::attr::NL_ATTR_ALIGN_TO - 1))
+        .map(|end| end & !(super::attr::NL_ATTR_ALIGN_TO - 1))
+        .and_then(|start| payload.get(start..))
+    {
+        Some(attrs) => attrs,
+        None => return ext_ack,
+    };
+
+    while let Some(attr) = attrs.get(..super::attr::NlAttribute::SIZE) {
+        let len = u16::from_ne_bytes([attr[0], attr[1]]) as usize;
+        let r#type = u16::from_ne_bytes([attr[2], attr[3]]);
+        let value = match len
+            .checked_sub(super::attr::NlAttribute::SIZE)
+            .and_then(|value_len| {
+                attrs
+                    .get(super::attr::NlAttribute::SIZE..)?
+                    .get(..value_len)
+            }) {
+            Some(value) => value,
+            None => break,
+        };
+
+        match r#type {
+            NLMSGERR_ATTR_MSG => {
+                let end = value.iter().position(|&b| b == 0).unwrap_or(value.len());
+                ext_ack.message = Some(String::from_utf8_lossy(&value[..end]).into_owned());
+            }
+            NLMSGERR_ATTR_OFFS => {
+                if let Ok(offset) = value.try_into() {
+                    ext_ack.offset = Some(u32::from_ne_bytes(offset));
+                }
+            }
+            _ => {}
+        }
+
+        attrs = attrs
+            .get(super::attr::nl_attr_align(len)..)
+            .unwrap_or_default();
+    }
+
+    ext_ack
 }
 
 pub fn validate_ack(reader: &mut impl std::io::Read) -> Result<(), NlMsgHeaderParseError> {
@@ -464,7 +569,10 @@ mod tests {
 
         let replies = parse(&bytes);
         assert_eq!(replies.len(), 1);
-        assert!(matches!(replies[0], Err(NlMsgHeaderParseError::Netlink(1))));
+        assert!(matches!(
+            replies[0],
+            Err(NlMsgHeaderParseError::Netlink(1, _))
+        ));
     }
 
     #[test]
@@ -575,5 +683,154 @@ mod tests {
             items[1],
             Err(NlMsgHeaderParseError::DumpInterrupted)
         ));
+    }
+
+    const NLMSGERR_ATTR_MSG: u16 = 1;
+    const NLMSGERR_ATTR_OFFS: u16 = 2;
+    const EINVAL: i32 = 22;
+
+    /// a request as the kernel echoes it: a header claiming `len` bytes, then `payload`
+    fn request(len: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&len.to_ne_bytes());
+        bytes.extend_from_slice(&[0x10, 0, 0x05, 0x06]); // RTM_NEWLINK, flags
+        bytes.extend_from_slice(&1u32.to_ne_bytes()); // seq
+        bytes.extend_from_slice(&0u32.to_ne_bytes()); // pid
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// an `NLMSG_ERROR` message: `-errno`, the echoed request, then the raw attribute bytes
+    fn ext_ack_error_message(flags: u16, errno: i32, request: &[u8], attrs: &[u8]) -> Vec<u8> {
+        let mut payload = (-errno).to_le_bytes().to_vec();
+        payload.extend_from_slice(request);
+        payload.resize(super::super::attr::nl_attr_align(payload.len()), 0);
+        payload.extend_from_slice(attrs);
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&((NlMsgHeader::SIZE + payload.len()) as u32).to_ne_bytes());
+        bytes.extend_from_slice(&types::NLMSG_ERROR.to_ne_bytes());
+        bytes.extend_from_slice(&flags.to_ne_bytes());
+        bytes.extend_from_slice(&1u32.to_ne_bytes());
+        bytes.extend_from_slice(&0u32.to_ne_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
+    }
+
+    /// one attribute, padded to 4 bytes
+    fn attr(r#type: u16, value: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&((4 + value.len()) as u16).to_ne_bytes());
+        bytes.extend_from_slice(&r#type.to_ne_bytes());
+        bytes.extend_from_slice(value);
+        bytes.resize(super::super::attr::nl_attr_align(bytes.len()), 0);
+        bytes
+    }
+
+    fn ext_ack_of(bytes: &[u8]) -> (i32, NlExtAck) {
+        let mut reader = bytes;
+        match validate_ack(&mut reader) {
+            Err(NlMsgHeaderParseError::Netlink(errno, ext_ack)) => {
+                assert!(reader.is_empty(), "{} bytes left unread", reader.len());
+                (errno, ext_ack)
+            }
+            other => panic!("expected a netlink error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capped_error_carries_extended_ack_message_and_offset() {
+        let mut attrs = attr(NLMSGERR_ATTR_MSG, b"Invalid MTU\0");
+        attrs.extend(attr(NLMSGERR_ATTR_OFFS, &36u32.to_ne_bytes()));
+        let bytes = ext_ack_error_message(
+            flags::NLM_F_CAPPED | flags::NLM_F_ACK_TLVS,
+            EINVAL,
+            &request(40, &[]),
+            &attrs,
+        );
+
+        let (errno, ext_ack) = ext_ack_of(&bytes);
+        assert_eq!(errno, EINVAL);
+        assert_eq!(
+            ext_ack,
+            NlExtAck {
+                message: Some("Invalid MTU".to_string()),
+                offset: Some(36),
+            }
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            NlMsgHeaderParseError::Netlink(errno, ext_ack)
+                .to_string()
+                .ends_with("(os error 22): Invalid MTU")
+        );
+    }
+
+    #[test]
+    fn uncapped_error_skips_the_echoed_request_before_extended_ack() {
+        // 22 bytes of request: the attributes start at the next 4-byte boundary
+        let bytes = ext_ack_error_message(
+            flags::NLM_F_ACK_TLVS,
+            EINVAL,
+            &request(22, &[0xaa; 6]),
+            &attr(NLMSGERR_ATTR_MSG, b"Unknown device type\0"),
+        );
+
+        let (errno, ext_ack) = ext_ack_of(&bytes);
+        assert_eq!(errno, EINVAL);
+        assert_eq!(ext_ack.message.as_deref(), Some("Unknown device type"));
+        assert_eq!(ext_ack.offset, None);
+    }
+
+    #[test]
+    fn error_without_ack_tlvs_has_no_extended_ack() {
+        let mut bytes = ext_ack_error_message(
+            0,
+            EINVAL,
+            &request(16, &[]),
+            &attr(NLMSGERR_ATTR_MSG, b"ignored\0"),
+        );
+        let message_len = bytes.len();
+        bytes.extend_from_slice(b"next");
+
+        let mut reader = &bytes[..];
+        match validate_ack(&mut reader) {
+            Err(NlMsgHeaderParseError::Netlink(EINVAL, ext_ack)) => {
+                assert_eq!(ext_ack, NlExtAck::default())
+            }
+            other => panic!("expected a netlink error, got {other:?}"),
+        }
+        assert_eq!(
+            reader, b"next",
+            "the {message_len} bytes message is consumed"
+        );
+    }
+
+    #[test]
+    fn malformed_extended_ack_keeps_what_was_parsed() {
+        // an attribute shorter than its own header, then one longer than the message
+        for trailing in [[2u8, 0, 9, 0], [0xff, 0, 9, 0]] {
+            let mut attrs = attr(NLMSGERR_ATTR_MSG, b"first\0");
+            attrs.extend_from_slice(&trailing);
+            let bytes = ext_ack_error_message(
+                flags::NLM_F_CAPPED | flags::NLM_F_ACK_TLVS,
+                EINVAL,
+                &request(16, &[]),
+                &attrs,
+            );
+
+            let (errno, ext_ack) = ext_ack_of(&bytes);
+            assert_eq!(errno, EINVAL);
+            assert_eq!(ext_ack.message.as_deref(), Some("first"));
+        }
+
+        // an echoed request length past the end of the message
+        let bytes = ext_ack_error_message(
+            flags::NLM_F_ACK_TLVS,
+            EINVAL,
+            &request(u32::MAX, &[]),
+            &attr(NLMSGERR_ATTR_MSG, b"unreachable\0"),
+        );
+        assert_eq!(ext_ack_of(&bytes), (EINVAL, NlExtAck::default()));
     }
 }

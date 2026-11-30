@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `netlink::socket::SOCK_CLOEXEC`, exported next to `SOCK_RAW`, to pass to `NlSocket::open_with_flags`.
 - `netlink::socket::SOCK_NONBLOCK` opens a non-blocking netlink socket through `NlSocket::open_with_flags`.
 - `NlSocket::bind_autopid` binds a netlink socket with a port id assigned by the kernel, so several sockets of the same protocol can be bound in one process. The default port id set by `NlSocket::open` is still the process id.
+- `NlSocket::open` asks the kernel for extended acknowledgements (`NETLINK_EXT_ACK`), and `NlSocket::set_extended_ack` sets it on demand. A kernel refusing the option keeps working without it.
+- Error replies are parsed for their `NLMSGERR_ATTR_MSG` and `NLMSGERR_ATTR_OFFS` attributes, honouring `NLM_F_ACK_TLVS` and `NLM_F_CAPPED`, and exposed as `NlExtAck`: a failed request now says, for instance, `Operation not supported (os error 95): Unknown device type`.
 
 ### ✍️ Changed
 
@@ -34,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Code that reads datagrams from non-kernel senders, such as `NETLINK_USERSOCK` peers or udev events on `NETLINK_KOBJECT_UEVENT` multicast group 2, no longer receives them through `recv` or `Read` and must use `NlSocket::recv_from`.
 - **Behaviour change:** `NlSocket::open` now opens the socket with `SOCK_CLOEXEC`, so `NlSocket::new` and `NetlinkSocket::new_vectored` sockets are no longer inherited by programs started with `exec` (`Command::spawn`, ...). A forked child that does not `exec` still holds a copy. Call `NlSocket::open_with_flags(bus, 0)` to keep an inheritable descriptor; `open_with_flags` itself is unchanged.
 - `NlMsgHeaderParseError` gains the `DumpInterrupted` variant, and `NetnsInnerExecutionError` gains `ResponseErrorHeaderParseDumpInterrupted` to carry it out of a network namespace. Code matching either enum exhaustively must handle the new variant.
+- **Breaking:** `NlMsgHeaderParseError::Netlink(i32)` becomes `NlMsgHeaderParseError::Netlink(i32, NlExtAck)`; the errno is unchanged. Errors reported from inside a network namespace execution keep the errno only.
+- An `NLMSG_ERROR` message too short to hold its header or its error code is reported as an `Io` error instead of underflowing its length.
 
 ### ⛑️ Fixed
 

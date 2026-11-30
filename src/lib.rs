@@ -119,7 +119,9 @@ impl<P> ResponseError<P> {
             ResponseError::Io(error) => Err(ResponseError::Io(error)),
             ResponseError::HeaderParse(nl_msg_header_parse_error) => {
                 match &nl_msg_header_parse_error {
-                    netlink::msg::NlMsgHeaderParseError::Netlink(error) if *error == os_error => {
+                    netlink::msg::NlMsgHeaderParseError::Netlink(error, _)
+                        if *error == os_error =>
+                    {
                         Ok(())
                     }
                     _ => Err(ResponseError::HeaderParse(nl_msg_header_parse_error)),
