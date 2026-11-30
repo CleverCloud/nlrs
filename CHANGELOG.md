@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.3.0 - 2026-11-30
+
 ### ✨ Added
 
 - `netlink::utils::AnyBitPattern`, an unsafe marker trait for types for which every byte pattern of their size is a valid value. It is implemented for the integer types, arrays of them, and the crate's message headers and attribute structures.
