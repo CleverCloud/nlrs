@@ -171,74 +171,79 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
             return None;
         }
 
-        let header = match NlMsgHeader::read(&mut self.reader).map_err(NlMsgHeaderParseError::Io) {
-            Ok(h) => h,
-            Err(err) => return Some(Err(err)),
-        };
-        match header.parse_type() {
-            Err(_) => {
-                let Some(payload_len) = (header.len as usize).checked_sub(NlMsgHeader::SIZE) else {
-                    self.has_parsed_error = true;
-                    return Some(Err(NlMsgHeaderParseError::Io(std::io::Error::from(
-                        std::io::ErrorKind::InvalidData,
-                    ))));
+        loop {
+            let header =
+                match NlMsgHeader::read(&mut self.reader).map_err(NlMsgHeaderParseError::Io) {
+                    Ok(h) => h,
+                    Err(err) => return Some(Err(err)),
                 };
-                Some(Ok((self.payload_parser)(self.reader, payload_len)))
-            }
-            Ok(NlMsgHeaderType::NlmsgDone) => None,
-            Ok(NlMsgHeaderType::NlmsgOverrun) => Some(Err(NlMsgHeaderParseError::DataLoss)),
-            Ok(NlMsgHeaderType::NlmsgError) => {
-                // payload is a 4 bytes error code followed by the bytes skipped below
-                let Some(remaining_bytes) =
-                    (header.len as usize).checked_sub(NlMsgHeader::SIZE + 4)
-                else {
-                    self.has_parsed_error = true;
-                    return Some(Err(NlMsgHeaderParseError::Io(std::io::Error::from(
-                        std::io::ErrorKind::InvalidData,
-                    ))));
-                };
-
-                let mut err = [0u8; 4];
-                if let Err(err) = self
-                    .reader
-                    .read(&mut err)
-                    .map_err(NlMsgHeaderParseError::Io)
-                {
-                    return Some(Err(err));
+            return match header.parse_type() {
+                Err(_) => {
+                    let Some(payload_len) = (header.len as usize).checked_sub(NlMsgHeader::SIZE)
+                    else {
+                        self.has_parsed_error = true;
+                        return Some(Err(NlMsgHeaderParseError::Io(std::io::Error::from(
+                            std::io::ErrorKind::InvalidData,
+                        ))));
+                    };
+                    Some(Ok((self.payload_parser)(self.reader, payload_len)))
                 }
-                let err = i32::from_le_bytes(err);
+                Ok(NlMsgHeaderType::NlmsgDone) => None,
+                Ok(NlMsgHeaderType::NlmsgOverrun) => Some(Err(NlMsgHeaderParseError::DataLoss)),
+                Ok(NlMsgHeaderType::NlmsgError) => {
+                    // payload is a 4 bytes error code followed by the bytes skipped below
+                    let Some(remaining_bytes) =
+                        (header.len as usize).checked_sub(NlMsgHeader::SIZE + 4)
+                    else {
+                        self.has_parsed_error = true;
+                        return Some(Err(NlMsgHeaderParseError::Io(std::io::Error::from(
+                            std::io::ErrorKind::InvalidData,
+                        ))));
+                    };
 
-                if let Err(err) = super::utils::skip_n_bytes(self.reader, remaining_bytes)
-                    .map_err(NlMsgHeaderParseError::Io)
-                {
-                    return Some(Err(err));
+                    let mut err = [0u8; 4];
+                    if let Err(err) = self
+                        .reader
+                        .read(&mut err)
+                        .map_err(NlMsgHeaderParseError::Io)
+                    {
+                        return Some(Err(err));
+                    }
+                    let err = i32::from_le_bytes(err);
+
+                    if let Err(err) = super::utils::skip_n_bytes(self.reader, remaining_bytes)
+                        .map_err(NlMsgHeaderParseError::Io)
+                    {
+                        return Some(Err(err));
+                    }
+
+                    if err != 0 {
+                        self.has_parsed_error = true;
+                        Some(Err(NlMsgHeaderParseError::Netlink(-err)))
+                    } else {
+                        // ACK message
+                        None
+                    }
                 }
+                Ok(NlMsgHeaderType::NlmsgNoop) => {
+                    let Some(remaining_bytes) =
+                        (header.len as usize).checked_sub(NlMsgHeader::SIZE)
+                    else {
+                        return Some(Err(NlMsgHeaderParseError::Io(
+                            std::io::ErrorKind::InvalidData.into(),
+                        )));
+                    };
 
-                if err != 0 {
-                    self.has_parsed_error = true;
-                    Some(Err(NlMsgHeaderParseError::Netlink(-err)))
-                } else {
-                    // ACK message
-                    None
+                    if let Err(err) = super::utils::skip_n_bytes(self.reader, remaining_bytes)
+                        .map_err(NlMsgHeaderParseError::Io)
+                    {
+                        return Some(Err(err));
+                    }
+
+                    // nothing to report, continue with the next message
+                    continue;
                 }
-            }
-            Ok(NlMsgHeaderType::NlmsgNoop) => {
-                let Some(remaining_bytes) = (header.len as usize).checked_sub(NlMsgHeader::SIZE)
-                else {
-                    return Some(Err(NlMsgHeaderParseError::Io(
-                        std::io::ErrorKind::InvalidData.into(),
-                    )));
-                };
-
-                if let Err(err) = super::utils::skip_n_bytes(self.reader, remaining_bytes)
-                    .map_err(NlMsgHeaderParseError::Io)
-                {
-                    return Some(Err(err));
-                }
-
-                // nothing to report, continue with the next message
-                self.next()
-            }
+            };
         }
     }
 }
@@ -390,6 +395,18 @@ mod tests {
     fn noop_consecutive_are_skipped() {
         let mut bytes = message(types::NLMSG_NOOP, &[]);
         bytes.extend(message(types::NLMSG_NOOP, &[0xff; 8]));
+        bytes.extend(message(NLMSG_MIN_TYPE, &[1, 2, 3, 4]));
+        bytes.extend(message(types::NLMSG_DONE, &[0; 4]));
+
+        let replies = parse(&bytes);
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(&replies[0], Ok(payload) if payload == &[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn noop_long_run_does_not_grow_the_stack() {
+        let noop = message(types::NLMSG_NOOP, &[]);
+        let mut bytes = noop.repeat(50_000);
         bytes.extend(message(NLMSG_MIN_TYPE, &[1, 2, 3, 4]));
         bytes.extend(message(types::NLMSG_DONE, &[0; 4]));
 
