@@ -156,7 +156,12 @@ pub enum WireguardDeviceAttribute {
     PublicKey([u8; WG_KEY_LEN]),
     ListenPort(u16),
     FwMark(u32),
-    Peers(Vec<WireguardPeer>),
+    /// the peers of one dump message, each as its attributes
+    ///
+    /// A peer whose allowed ips do not fit in one message is continued at the
+    /// start of the next message by an entry carrying only its public key and
+    /// the remaining allowed ips: [`WireguardDevice::try_from`] merges them.
+    Peers(Vec<Vec<WireguardPeerAttribute>>),
 }
 
 #[derive(Debug)]
@@ -244,7 +249,7 @@ impl TryFrom<Vec<WireguardPeerAttribute>> for WireguardPeer {
         let mut persistent_keepalive_interval = None;
         let mut rx_bytes = None;
         let mut tx_bytes = None;
-        let mut allowed_ips = None;
+        let mut allowed_ips = Vec::new();
 
         for attribute in value {
             match attribute {
@@ -257,7 +262,7 @@ impl TryFrom<Vec<WireguardPeerAttribute>> for WireguardPeer {
                 WireguardPeerAttribute::LastHandshakeTime => {}
                 WireguardPeerAttribute::RxBytes(bytes) => rx_bytes = Some(bytes),
                 WireguardPeerAttribute::TxBytes(bytes) => tx_bytes = Some(bytes),
-                WireguardPeerAttribute::AllowedIps(ips) => allowed_ips = Some(ips),
+                WireguardPeerAttribute::AllowedIps(ips) => allowed_ips.extend(ips),
                 WireguardPeerAttribute::ProtocolVersion(_) => {}
             }
         }
@@ -270,7 +275,7 @@ impl TryFrom<Vec<WireguardPeerAttribute>> for WireguardPeer {
                 .ok_or(GetDeviceParseError::NoPersitentKeepaliveInterval)?,
             rx_bytes: rx_bytes.ok_or(GetDeviceParseError::NoPeerRxBytes)?,
             tx_bytes: tx_bytes.ok_or(GetDeviceParseError::NoPeerTxBytes)?,
-            allowed_ips: allowed_ips.unwrap_or_default(),
+            allowed_ips,
         })
     }
 }
@@ -285,6 +290,18 @@ pub struct WireguardDevice {
     pub peers: Vec<WireguardPeer>,
 }
 
+fn peer_public_key(attributes: &[WireguardPeerAttribute]) -> Option<&[u8; WG_KEY_LEN]> {
+    attributes.iter().find_map(|attribute| match attribute {
+        WireguardPeerAttribute::PublicKey(key) => Some(key),
+        _ => None,
+    })
+}
+
+/// Build a device from the attributes of every message of a dump.
+///
+/// [`WireguardDeviceAttribute::Peers`] may appear several times, once per
+/// message: their peers are appended in order, and an entry carrying the same
+/// public key as the peer before it continues that peer, as the `wg` tool does.
 impl TryFrom<Vec<WireguardDeviceAttribute>> for WireguardDevice {
     type Error = GetDeviceParseError;
 
@@ -294,7 +311,7 @@ impl TryFrom<Vec<WireguardDeviceAttribute>> for WireguardDevice {
         let mut private_key = None;
         let mut public_key = None;
         let mut listen_port = None;
-        let mut peers = None;
+        let mut peers: Vec<Vec<WireguardPeerAttribute>> = Vec::new();
 
         for attribute in value {
             match attribute {
@@ -303,7 +320,19 @@ impl TryFrom<Vec<WireguardDeviceAttribute>> for WireguardDevice {
                 WireguardDeviceAttribute::PrivateKey(key) => private_key = Some(key),
                 WireguardDeviceAttribute::PublicKey(key) => public_key = Some(key),
                 WireguardDeviceAttribute::ListenPort(port) => listen_port = Some(port),
-                WireguardDeviceAttribute::Peers(wireguard_peers) => peers = Some(wireguard_peers),
+                WireguardDeviceAttribute::Peers(wireguard_peers) => {
+                    for peer in wireguard_peers {
+                        match peers.last_mut() {
+                            Some(previous)
+                                if peer_public_key(previous).is_some()
+                                    && peer_public_key(previous) == peer_public_key(&peer) =>
+                            {
+                                previous.extend(peer)
+                            }
+                            _ => peers.push(peer),
+                        }
+                    }
+                }
                 WireguardDeviceAttribute::FwMark(_) => {}
             }
         }
@@ -314,7 +343,10 @@ impl TryFrom<Vec<WireguardDeviceAttribute>> for WireguardDevice {
             private_key: private_key.ok_or(GetDeviceParseError::NoPrivateKey)?,
             public_key: public_key.ok_or(GetDeviceParseError::NoPublicKey)?,
             listen_port: listen_port.ok_or(GetDeviceParseError::NoListenPort)?,
-            peers: peers.unwrap_or_default(),
+            peers: peers
+                .into_iter()
+                .map(WireguardPeer::try_from)
+                .collect::<Result<_, _>>()?,
         })
     }
 }
@@ -570,25 +602,16 @@ pub fn read_wg_peer_attr(
 pub fn read_wg_peer(
     reader: &mut impl std::io::Read,
     attribute: crate::netlink::attr::NlAttribute,
-) -> Result<WireguardPeer, crate::ResponseError<GetDeviceParseError>> {
-    let attributes: Result<Vec<WireguardPeerAttribute>, crate::ResponseError<GetDeviceParseError>> =
-        crate::netlink::attr::NlAttributeIter::new(
-            reader,
-            read_wg_peer_attr,
-            attribute.len as usize,
-        )
+) -> Result<Vec<WireguardPeerAttribute>, crate::ResponseError<GetDeviceParseError>> {
+    crate::netlink::attr::NlAttributeIter::new(reader, read_wg_peer_attr, attribute.len as usize)
         .map(|result| result.map_err(Into::into).and_then(core::convert::identity))
-        .collect();
-
-    attributes?
-        .try_into()
-        .map_err(crate::ResponseError::ProtocolParse)
+        .collect()
 }
 
 pub fn read_wg_peers(
     reader: &mut impl std::io::Read,
     len: usize,
-) -> Result<Vec<WireguardPeer>, crate::ResponseError<GetDeviceParseError>> {
+) -> Result<Vec<Vec<WireguardPeerAttribute>>, crate::ResponseError<GetDeviceParseError>> {
     crate::netlink::attr::NlAttributeIter::new(reader, read_wg_peer, len)
         .map(|result| result.map_err(Into::into).and_then(core::convert::identity))
         .collect()
@@ -674,6 +697,31 @@ pub fn read_get_device_response(
         .collect()
 }
 
+/// Parse every message of a `WG_CMD_GET_DEVICE` dump reply into one device.
+///
+/// The kernel splits a device with many peers across several messages, each
+/// one carrying more peers. The device attributes come with the first message,
+/// and again with a later one when no peer has been dumped completely yet,
+/// that is when the first peer's allowed ips span several messages. Messages
+/// are read until `NLMSG_DONE`, and the first error is
+/// returned, including [`crate::netlink::msg::NlMsgHeaderParseError::DumpInterrupted`]
+/// set on any message, which means the request must be sent again.
+pub fn read_get_device_dump<R: std::io::Read>(
+    reader: &mut R,
+) -> Result<WireguardDevice, crate::ResponseError<GetDeviceParseError>> {
+    let mut attributes = None;
+    for message in crate::netlink::msg::NlMsgIter::new(reader, read_get_device_response) {
+        attributes
+            .get_or_insert_with(Vec::new)
+            .extend(message.map_err(crate::ResponseError::HeaderParse)??);
+    }
+
+    attributes
+        .ok_or(GetDeviceParseError::NoResponse)
+        .and_then(WireguardDevice::try_from)
+        .map_err(crate::ResponseError::ProtocolParse)
+}
+
 /// set message type and flags for a WG_CMD_GET_DEVICE request
 pub fn get_device_nl_header(header: &mut NlMsgHeader, family: u16) {
     const FLAGS: u16 = NLM_F_REQUEST | NLM_F_DUMP;
@@ -735,20 +783,7 @@ impl<'a, Buffer: std::io::Write> GenericMessageBuilder<'a>
     fn parse_response(
         reader: &mut impl std::io::Read,
     ) -> Result<Self::Output, crate::ResponseError<Self::ParseError>> {
-        let mut message = crate::netlink::msg::NlMsgIter::new(reader, read_get_device_response);
-
-        match message.next() {
-            Some(e) => e
-                .map_err(crate::ResponseError::HeaderParse)
-                .and_then(core::convert::identity)
-                .and_then(|attributes| {
-                    WireguardDevice::try_from(attributes)
-                        .map_err(crate::ResponseError::ProtocolParse)
-                }),
-            None => Err(crate::ResponseError::ProtocolParse(
-                GetDeviceParseError::NoResponse,
-            )),
-        }
+        read_get_device_dump(reader)
     }
 }
 
@@ -807,20 +842,7 @@ impl<'a, Buffer: std::io::Write> GenericMessageBuilder<'a>
     fn parse_response(
         reader: &mut impl std::io::Read,
     ) -> Result<Self::Output, crate::ResponseError<Self::ParseError>> {
-        let mut message = crate::netlink::msg::NlMsgIter::new(reader, read_get_device_response);
-
-        match message.next() {
-            Some(e) => e
-                .map_err(crate::ResponseError::HeaderParse)
-                .and_then(core::convert::identity)
-                .and_then(|attributes| {
-                    WireguardDevice::try_from(attributes)
-                        .map_err(crate::ResponseError::ProtocolParse)
-                }),
-            None => Err(crate::ResponseError::ProtocolParse(
-                GetDeviceParseError::NoResponse,
-            )),
-        }
+        read_get_device_dump(reader)
     }
 }
 
@@ -1314,5 +1336,290 @@ impl<'a, Buffer: std::io::Write> GenericMessageBuilder<'a>
     ) -> Result<Self::Output, crate::ResponseError<Self::ParseError>> {
         crate::netlink::msg::validate_ack(reader)
             .map_err(crate::ResponseError::<Self::ParseError>::HeaderParse)
+    }
+}
+
+#[cfg(test)]
+mod get_device_dump_tests {
+    use super::*;
+    use crate::netlink::msg::{NlMsgHeaderParseError, flags, types};
+
+    const WIREGUARD_FAMILY_ID: u16 = 0x20;
+
+    /// craft one netlink attribute, padded to 4 bytes
+    fn attr(r#type: u16, payload: &[u8]) -> Vec<u8> {
+        let len = crate::netlink::attr::NlAttribute::SIZE + payload.len();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(len as u16).to_ne_bytes());
+        bytes.extend_from_slice(&r#type.to_ne_bytes());
+        bytes.extend_from_slice(payload);
+        bytes.resize(len.next_multiple_of(4), 0);
+        bytes
+    }
+
+    /// craft one netlink message: header followed by `payload`
+    fn message(r#type: u16, flags: u16, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&((NlMsgHeader::SIZE + payload.len()) as u32).to_ne_bytes());
+        bytes.extend_from_slice(&r#type.to_ne_bytes());
+        bytes.extend_from_slice(&flags.to_ne_bytes());
+        bytes.extend_from_slice(&1u32.to_ne_bytes());
+        bytes.extend_from_slice(&0u32.to_ne_bytes());
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// craft one WG_CMD_GET_DEVICE dump message carrying `attributes`
+    fn device_message(flags: u16, attributes: &[Vec<u8>]) -> Vec<u8> {
+        let mut payload = vec![WG_CMD_GET_DEVICE, WIREGUARD_GENL_VERSION, 0, 0];
+        payload.extend(attributes.concat());
+        message(WIREGUARD_FAMILY_ID, flags, &payload)
+    }
+
+    fn allowed_ip(last_octet: u8) -> Vec<u8> {
+        attr(
+            crate::netlink::attr::nl_nest(0),
+            &[
+                attr(
+                    wgallowedip_attributes::WGALLOWEDIP_A_FAMILY,
+                    &2u16.to_ne_bytes(),
+                ),
+                attr(
+                    wgallowedip_attributes::WGALLOWEDIP_A_IPADDR,
+                    &[10, 0, 0, last_octet],
+                ),
+                attr(wgallowedip_attributes::WGALLOWEDIP_A_CIDR_MASK, &[32]),
+            ]
+            .concat(),
+        )
+    }
+
+    fn allowed_ips(last_octets: &[u8]) -> Vec<u8> {
+        let ips: Vec<Vec<u8>> = last_octets.iter().copied().map(allowed_ip).collect();
+        attr(wgpeer_attributes::NESTED_WGPEER_A_ALLOWEDIPS, &ips.concat())
+    }
+
+    /// a complete peer, as the kernel emits it the first time it dumps it
+    fn peer(key: u8, last_octets: &[u8]) -> Vec<u8> {
+        attr(
+            crate::netlink::attr::nl_nest(0),
+            &[
+                attr(wgpeer_attributes::WGPEER_A_PUBLIC_KEY, &[key; WG_KEY_LEN]),
+                attr(wgpeer_attributes::WGPEER_A_PRESHARED_KEY, &[0; WG_KEY_LEN]),
+                attr(wgpeer_attributes::WGPEER_A_LAST_HANDSHAKE_TIME, &[0; 16]),
+                attr(
+                    wgpeer_attributes::WGPEER_A_PERSISTENT_KEEPALIVE_INTERVAL,
+                    &0u16.to_ne_bytes(),
+                ),
+                attr(wgpeer_attributes::WGPEER_A_TX_BYTES, &2u64.to_ne_bytes()),
+                attr(wgpeer_attributes::WGPEER_A_RX_BYTES, &1u64.to_ne_bytes()),
+                attr(
+                    wgpeer_attributes::WGPEER_A_PROTOCOL_VERSION,
+                    &1u32.to_ne_bytes(),
+                ),
+                allowed_ips(last_octets),
+            ]
+            .concat(),
+        )
+    }
+
+    /// the rest of a peer whose allowed ips did not fit in the previous message:
+    /// the kernel repeats only its public key
+    fn peer_continuation(key: u8, last_octets: &[u8]) -> Vec<u8> {
+        attr(
+            crate::netlink::attr::nl_nest(0),
+            &[
+                attr(wgpeer_attributes::WGPEER_A_PUBLIC_KEY, &[key; WG_KEY_LEN]),
+                allowed_ips(last_octets),
+            ]
+            .concat(),
+        )
+    }
+
+    fn peers(peers: &[Vec<u8>]) -> Vec<u8> {
+        attr(
+            wgdevice_attributes::NESTED_WGDEVICE_A_PEERS,
+            &peers.concat(),
+        )
+    }
+
+    /// the first message of a dump: device attributes, then peers
+    fn first_message(flags: u16, device_peers: &[Vec<u8>]) -> Vec<u8> {
+        device_message(
+            flags,
+            &[
+                attr(
+                    wgdevice_attributes::WGDEVICE_A_LISTEN_PORT,
+                    &51820u16.to_ne_bytes(),
+                ),
+                attr(wgdevice_attributes::WGDEVICE_A_FWMARK, &0u32.to_ne_bytes()),
+                attr(wgdevice_attributes::WGDEVICE_A_IFINDEX, &7u32.to_ne_bytes()),
+                attr(wgdevice_attributes::WGDEVICE_A_IFNAME, b"wg0\0"),
+                attr(
+                    wgdevice_attributes::WGDEVICE_A_PRIVATE_KEY,
+                    &[0xaa; WG_KEY_LEN],
+                ),
+                attr(
+                    wgdevice_attributes::WGDEVICE_A_PUBLIC_KEY,
+                    &[0xbb; WG_KEY_LEN],
+                ),
+                peers(device_peers),
+            ],
+        )
+    }
+
+    /// a later message of a dump, once a peer was dumped completely: the kernel
+    /// sends only the peers nest
+    fn next_message(flags: u16, device_peers: &[Vec<u8>]) -> Vec<u8> {
+        device_message(flags, &[peers(device_peers)])
+    }
+
+    fn done() -> Vec<u8> {
+        message(types::NLMSG_DONE, flags::NLM_F_MULTI, &0i32.to_ne_bytes())
+    }
+
+    fn parse_by_name(
+        bytes: &[u8],
+    ) -> Result<WireguardDevice, crate::ResponseError<GetDeviceParseError>> {
+        GetDeviceByNameMessageBuilder::<Vec<u8>>::parse_response(&mut &bytes[..])
+    }
+
+    fn parse_by_index(
+        bytes: &[u8],
+    ) -> Result<WireguardDevice, crate::ResponseError<GetDeviceParseError>> {
+        GetDeviceByIndexMessageBuilder::<Vec<u8>>::parse_response(&mut &bytes[..])
+    }
+
+    fn peer_summary(device: &WireguardDevice) -> Vec<(u8, Vec<u8>)> {
+        device
+            .peers
+            .iter()
+            .map(|peer| {
+                let octets = peer
+                    .allowed_ips
+                    .iter()
+                    .map(|ip| match ip.ip_address {
+                        std::net::IpAddr::V4(v4) => v4.octets()[3],
+                        std::net::IpAddr::V6(_) => unreachable!(),
+                    })
+                    .collect();
+                (peer.public_key[0], octets)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn single_message_dump_is_parsed() {
+        let bytes = [first_message(flags::NLM_F_MULTI, &[peer(1, &[1])]), done()].concat();
+
+        for result in [parse_by_name(&bytes), parse_by_index(&bytes)] {
+            let device = result.unwrap();
+            assert_eq!(device.interface_index, 7);
+            assert_eq!(device.interface_name, "wg0");
+            assert_eq!(peer_summary(&device), vec![(1, vec![1])]);
+        }
+    }
+
+    #[test]
+    fn two_message_dump_merges_peers() {
+        let bytes = [
+            first_message(flags::NLM_F_MULTI, &[peer(1, &[1]), peer(2, &[2])]),
+            next_message(flags::NLM_F_MULTI, &[peer(3, &[3])]),
+            done(),
+        ]
+        .concat();
+
+        for result in [parse_by_name(&bytes), parse_by_index(&bytes)] {
+            let device = result.unwrap();
+            assert_eq!(device.interface_index, 7);
+            assert_eq!(device.interface_name, "wg0");
+            assert_eq!(device.listen_port, 51820);
+            assert_eq!(
+                peer_summary(&device),
+                vec![(1, vec![1]), (2, vec![2]), (3, vec![3])]
+            );
+        }
+    }
+
+    #[test]
+    fn peer_split_across_messages_is_coalesced() {
+        let bytes = [
+            first_message(flags::NLM_F_MULTI, &[peer(1, &[1]), peer(2, &[2, 3])]),
+            next_message(
+                flags::NLM_F_MULTI,
+                &[peer_continuation(2, &[4, 5]), peer(3, &[6])],
+            ),
+            done(),
+        ]
+        .concat();
+
+        for result in [parse_by_name(&bytes), parse_by_index(&bytes)] {
+            let device = result.unwrap();
+            assert_eq!(
+                peer_summary(&device),
+                vec![(1, vec![1]), (2, vec![2, 3, 4, 5]), (3, vec![6])]
+            );
+        }
+    }
+
+    #[test]
+    fn first_peer_split_across_messages_is_coalesced() {
+        // no peer was complete after the first message, so the kernel repeats
+        // the device attributes before continuing the first peer
+        let bytes = [
+            first_message(flags::NLM_F_MULTI, &[peer(1, &[1, 2])]),
+            first_message(
+                flags::NLM_F_MULTI,
+                &[peer_continuation(1, &[3]), peer(2, &[4])],
+            ),
+            done(),
+        ]
+        .concat();
+
+        for result in [parse_by_name(&bytes), parse_by_index(&bytes)] {
+            let device = result.unwrap();
+            assert_eq!(device.interface_index, 7);
+            assert_eq!(device.interface_name, "wg0");
+            assert_eq!(
+                peer_summary(&device),
+                vec![(1, vec![1, 2, 3]), (2, vec![4])]
+            );
+        }
+    }
+
+    #[test]
+    fn dump_without_done_is_an_error() {
+        let bytes = first_message(flags::NLM_F_MULTI, &[peer(1, &[1])]);
+
+        for result in [parse_by_name(&bytes), parse_by_index(&bytes)] {
+            assert!(matches!(
+                result,
+                Err(crate::ResponseError::HeaderParse(
+                    NlMsgHeaderParseError::Io(_)
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn dump_intr_on_the_second_message_is_reported() {
+        let bytes = [
+            first_message(flags::NLM_F_MULTI, &[peer(1, &[1])]),
+            next_message(
+                flags::NLM_F_MULTI | flags::NLM_F_DUMP_INTR,
+                &[peer(2, &[2])],
+            ),
+            done(),
+        ]
+        .concat();
+
+        for result in [parse_by_name(&bytes), parse_by_index(&bytes)] {
+            assert!(matches!(
+                result,
+                Err(crate::ResponseError::HeaderParse(
+                    NlMsgHeaderParseError::DumpInterrupted
+                ))
+            ));
+        }
     }
 }

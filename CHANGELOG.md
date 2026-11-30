@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `NlSocket::bind_autopid` binds a netlink socket with a port id assigned by the kernel, so several sockets of the same protocol can be bound in one process. The default port id set by `NlSocket::open` is still the process id.
 - `NlSocket::open` asks the kernel for extended acknowledgements (`NETLINK_EXT_ACK`), and `NlSocket::set_extended_ack` sets it on demand. A kernel refusing the option keeps working without it.
 - Error replies are parsed for their `NLMSGERR_ATTR_MSG` and `NLMSGERR_ATTR_OFFS` attributes, honouring `NLM_F_ACK_TLVS` and `NLM_F_CAPPED`, and exposed as `NlExtAck`: a failed request now says, for instance, `Operation not supported (os error 95): Unknown device type`.
+- `wireguard::read_get_device_dump` parses every message of a WireGuard get-device dump reply into one `WireguardDevice`.
 
 ### ✍️ Changed
 
@@ -38,6 +39,7 @@ Code that reads datagrams from non-kernel senders, such as `NETLINK_USERSOCK` pe
 - `NlMsgHeaderParseError` gains the `DumpInterrupted` variant, and `NetnsInnerExecutionError` gains `ResponseErrorHeaderParseDumpInterrupted` to carry it out of a network namespace. Code matching either enum exhaustively must handle the new variant.
 - **Breaking:** `NlMsgHeaderParseError::Netlink(i32)` becomes `NlMsgHeaderParseError::Netlink(i32, NlExtAck)`; the errno is unchanged. Errors coming back through `execute_into_netns`, `async_execute_into_netns` and their `_closing_descriptors` variants do not carry the extended acknowledgement yet: they keep the errno only, with an empty `NlExtAck`.
 - `NeighbourAttribute::Other`, `RouteAttribute::Other`, the ipvs `ServiceAttribute::Other`, `DestinationAttribute::Other` and `GetInfoAttribute::Other`, and `GeNetlinkAttribute::Other` keep the payload of an attribute the crate does not model in the same way: they are now `Other(u16, Vec<u8>)` instead of `Other(u16)`, so patterns on `Other(t)` must become `Other(t, _)`. `DestinationAttribute` is no longer `Copy`, since it may now own a payload; it stays `Clone`. As for links and addresses, the payload of such an attribute is read whole, so one cut short by the end of the input is now a `ResponseError::Io` instead of being skipped.
+- `WireguardDeviceAttribute::Peers` now holds each peer as its `Vec<WireguardPeerAttribute>`, and `read_wg_peer` and `read_wg_peers` return those attributes instead of `WireguardPeer`: a peer split across dump messages is incomplete until merged. `WireguardDevice::try_from` merges the peers of every `Peers` attribute, and `WireguardPeer::try_from` appends every `AllowedIps` attribute instead of keeping the last one.
 
 ### ⛑️ Fixed
 
@@ -55,6 +57,7 @@ A socket opened with `NlSocket::open` or `NetlinkSocket::new_vectored` is blocki
 - Parsing a reply that carries `NLM_F_DUMP_INTR` now returns `NlMsgHeaderParseError::DumpInterrupted` and stops, instead of returning an interrupted, inconsistent dump as complete. The error is retryable: discard what was read and send the dump request again.
 - An `NLMSG_ERROR` message too short to hold its header or its error code is reported as an `Io` error instead of underflowing its length.
 - The WireGuard getting-started example no longer imports the `base64` crate, which is not a dependency, so it compiles. It is now `no_run` because it needs root or CAP_NET_ADMIN, and the `NlMsgHeader` layout diagram is no longer compiled as Rust.
+- `GetDeviceByIndexMessageBuilder` and `GetDeviceByNameMessageBuilder` now read the whole dump reply until `NLMSG_DONE`. They only read its first message, so a device whose peers the kernel split across several messages was returned without the remaining peers, and an `NLM_F_DUMP_INTR` set on a later message went unreported. Peers continued in the next message are merged back into one peer.
 
 ## 0.2.5 - 2026-11-25
 
