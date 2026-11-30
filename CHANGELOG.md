@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### ✍️ Changed
 
 - `AddressDetails` and `RawAddressDetails` have new public fields (`flags`, `scope`), so code building them with a struct literal must set them.
+- `LinkAttribute::Other` and `AddressAttribute::Other` keep the payload of an attribute the crate does not model: they are now `Other(u16, Vec<u8>)` instead of `Other(u16)`, so a caller can read such an attribute itself. Patterns on `Other(t)` must become `Other(t, _)`.
 
 ### ✍️ Changed
 

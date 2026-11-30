@@ -145,7 +145,8 @@ pub enum AddressAttribute {
     Broadcast(std::net::IpAddr),
     /// `IFA_FLAGS`: every address flag, see [`address_flags`]
     Flags(u32),
-    Other(u16),
+    /// an attribute this crate does not model: its type and its payload, without padding
+    Other(u16, Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -254,10 +255,9 @@ pub fn read_addr_attr(
         )
         .map(AddressAttribute::Flags),
 
-        other => {
-            crate::netlink::utils::skip_n_bytes(reader, attribute.len as usize)?;
-            Ok(AddressAttribute::Other(other))
-        }
+        other => crate::netlink::attr::read_vec_attr(reader, attribute.len as usize)
+            .map_err(crate::ResponseError::from)
+            .map(|payload| AddressAttribute::Other(other, payload)),
     }
 }
 
@@ -684,6 +684,13 @@ mod tests {
 
         // ipv4 loopback address without IFA_FLAGS: ifa_flags is used
         let mut attributes = Vec::new();
+        let cache_info: Vec<u8> = (0u8..16).collect();
+        crate::netlink::attr::write_slice_attr(
+            &mut attributes,
+            address_attributes::IFA_CACHEINFO,
+            &cache_info,
+        )
+        .unwrap();
         write_ip_address_attr(&mut attributes, address_attributes::IFA_ADDRESS, &v4).unwrap();
         write_ip_address_attr(&mut attributes, address_attributes::IFA_LOCAL, &v4).unwrap();
         bytes.extend(address_message(
@@ -725,6 +732,16 @@ mod tests {
         assert_eq!(
             (addresses[1].flags, addresses[1].scope),
             (address_flags::IFA_F_PERMANENT, RT_SCOPE_HOST)
+        );
+        // an attribute this crate does not model keeps its payload
+        assert!(
+            addresses[1].attributes.iter().any(|a| matches!(
+                a,
+                AddressAttribute::Other(address_attributes::IFA_CACHEINFO, payload)
+                    if *payload == cache_info
+            )),
+            "attributes: {:?}",
+            addresses[1].attributes
         );
     }
 

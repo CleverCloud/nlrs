@@ -167,7 +167,8 @@ pub enum LinkAttribute {
     Master(u32),
     /// link kind and slave kind (`IFLA_LINKINFO`)
     LinkInfo(LinkInfo),
-    Other(u16),
+    /// an attribute this crate does not model: its type and its payload, without padding
+    Other(u16, Vec<u8>),
     Weight(u32),
     OperationalState(u8),
     Group(u32),
