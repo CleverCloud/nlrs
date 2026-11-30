@@ -516,6 +516,103 @@ impl From<NetnsInnerIoError> for std::io::Error {
     }
 }
 
+/// safe (size is known at compile time) struct to transport a netlink error and its
+/// [`crate::netlink::msg::NlExtAck`] between processes.
+///
+/// It holds integers and a byte array only, without padding. The message is cut to
+/// [`NetnsInnerNetlinkError::MESSAGE_BUFFER_SIZE`] bytes on a UTF-8 character boundary.
+#[repr(C)]
+pub struct NetnsInnerNetlinkError {
+    errno: i32,
+    /// [`Self::HAS_MESSAGE`] and [`Self::HAS_OFFSET`]
+    present: u32,
+    offset: u32,
+    message_len: u32,
+    message: [u8; Self::MESSAGE_BUFFER_SIZE],
+}
+
+impl NetnsInnerNetlinkError {
+    /// maximum size of an extended acknowledgement message transported by a
+    /// [`NetnsInnerNetlinkError`] in bytes
+    pub const MESSAGE_BUFFER_SIZE: usize = NetnsInnerIoError::ERROR_STRING_BUFFER_SIZE;
+
+    const HAS_MESSAGE: u32 = 1;
+    const HAS_OFFSET: u32 = 2;
+
+    /// an errno without extended acknowledgement
+    pub const fn new(errno: i32) -> Self {
+        Self {
+            errno,
+            present: 0,
+            offset: 0,
+            message_len: 0,
+            message: [0; Self::MESSAGE_BUFFER_SIZE],
+        }
+    }
+}
+
+// `message_len` holds any length up to the buffer size
+const _: () = assert!(NetnsInnerNetlinkError::MESSAGE_BUFFER_SIZE <= u32::MAX as usize);
+// four 4-byte integers then the message bytes: no padding byte
+const _: () = assert!(
+    std::mem::size_of::<NetnsInnerNetlinkError>()
+        == 16 + NetnsInnerNetlinkError::MESSAGE_BUFFER_SIZE
+);
+
+// SAFETY: `#[repr(C)]`, integers and a byte array only, without padding (checked
+// above): every byte pattern is a valid value.
+unsafe impl crate::netlink::utils::AnyBitPattern for NetnsInnerNetlinkError {}
+
+impl From<(i32, crate::netlink::msg::NlExtAck)> for NetnsInnerNetlinkError {
+    fn from((errno, ext_ack): (i32, crate::netlink::msg::NlExtAck)) -> Self {
+        let mut error = Self::new(errno);
+        if let Some(offset) = ext_ack.offset {
+            error.present |= Self::HAS_OFFSET;
+            error.offset = offset;
+        }
+        if let Some(message) = ext_ack.message {
+            // the largest character boundary that fits, 0 at worst
+            let end = (0..=message.len().min(Self::MESSAGE_BUFFER_SIZE))
+                .rev()
+                .find(|&end| message.is_char_boundary(end))
+                .unwrap_or(0);
+            error.message[..end].copy_from_slice(&message.as_bytes()[..end]);
+            error.present |= Self::HAS_MESSAGE;
+            // end <= MESSAGE_BUFFER_SIZE, which fits in an u32
+            error.message_len = end as u32;
+        }
+        error
+    }
+}
+
+impl From<NetnsInnerNetlinkError> for crate::netlink::msg::NlMsgHeaderParseError {
+    fn from(value: NetnsInnerNetlinkError) -> Self {
+        let message = (value.present & NetnsInnerNetlinkError::HAS_MESSAGE != 0).then(|| {
+            // the length comes from another process: never index with it. Past
+            // the buffer, keep what precedes the first NUL, like the parser of
+            // `NLMSGERR_ATTR_MSG`, rather than the zeroes left after the message
+            let message = usize::try_from(value.message_len)
+                .ok()
+                .and_then(|len| value.message.get(..len))
+                .unwrap_or_else(|| {
+                    let end = value
+                        .message
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(value.message.len());
+                    &value.message[..end]
+                });
+            String::from_utf8_lossy(message).into_owned()
+        });
+        let offset =
+            (value.present & NetnsInnerNetlinkError::HAS_OFFSET != 0).then_some(value.offset);
+        crate::netlink::msg::NlMsgHeaderParseError::Netlink(
+            value.errno,
+            crate::netlink::msg::NlExtAck { message, offset },
+        )
+    }
+}
+
 /// safe (size is knew at compile time) struct to transport a [`NetnsExecutionError`] between processes.
 ///
 /// The discriminant is the leading `u32`. It starts at 1, so a zero-filled
@@ -530,7 +627,7 @@ pub enum NetnsInnerExecutionError {
     ResponseErrorProtocolParse,
     ResponseErrorIo(NetnsInnerIoError),
     ResponseErrorHeaderParseIo(NetnsInnerIoError),
-    ResponseErrorHeaderParseNetlink(i32),
+    ResponseErrorHeaderParseNetlink(NetnsInnerNetlinkError),
     ResponseErrorHeaderParseDumpInterrupted,
     ResponseErrorHeaderParseDataLoss = INNER_EXECUTION_ERROR_LAST_TAG,
 }
@@ -575,7 +672,11 @@ const fn inner_execution_error_tag(error: &NetnsInnerExecutionError) -> u32 {
             const { bounded_tag(&E::ResponseErrorHeaderParseIo(IO)) }
         }
         E::ResponseErrorHeaderParseNetlink(_) => {
-            const { bounded_tag(&E::ResponseErrorHeaderParseNetlink(0)) }
+            const {
+                bounded_tag(&E::ResponseErrorHeaderParseNetlink(
+                    NetnsInnerNetlinkError::new(0),
+                ))
+            }
         }
         E::ResponseErrorHeaderParseDumpInterrupted => {
             const { bounded_tag(&E::ResponseErrorHeaderParseDumpInterrupted) }
@@ -636,12 +737,7 @@ impl From<NetnsInnerExecutionError> for NetnsExecutionError<()> {
                 ))
             }
             NetnsInnerExecutionError::ResponseErrorHeaderParseNetlink(err) => {
-                NetnsExecutionError::ResponseError(crate::ResponseError::HeaderParse(
-                    crate::netlink::msg::NlMsgHeaderParseError::Netlink(
-                        err,
-                        crate::netlink::msg::NlExtAck::default(),
-                    ),
-                ))
+                NetnsExecutionError::ResponseError(crate::ResponseError::HeaderParse(err.into()))
             }
             NetnsInnerExecutionError::ResponseErrorHeaderParseDataLoss => {
                 NetnsExecutionError::ResponseError(crate::ResponseError::HeaderParse(
@@ -689,8 +785,10 @@ impl<P> From<NetnsExecutionError<P>> for NetnsInnerExecutionError {
                         crate::netlink::msg::NlMsgHeaderParseError::Io(error) => {
                             NetnsInnerExecutionError::ResponseErrorHeaderParseIo(error.into())
                         }
-                        crate::netlink::msg::NlMsgHeaderParseError::Netlink(err, _) => {
-                            NetnsInnerExecutionError::ResponseErrorHeaderParseNetlink(err)
+                        crate::netlink::msg::NlMsgHeaderParseError::Netlink(err, ext_ack) => {
+                            NetnsInnerExecutionError::ResponseErrorHeaderParseNetlink(
+                                (err, ext_ack).into(),
+                            )
                         }
                         crate::netlink::msg::NlMsgHeaderParseError::DataLoss => {
                             NetnsInnerExecutionError::ResponseErrorHeaderParseDataLoss
