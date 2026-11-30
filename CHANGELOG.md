@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `netlink::utils::transpose_read` now requires `T: AnyBitPattern` instead of `T: Sized`, so it no longer builds a `bool`, an enum or any other type with invalid byte patterns from arbitrary bytes. A downstream type read through it needs an `unsafe impl AnyBitPattern`.
 - `NetnsInnerExecutionError` is now `#[repr(C, u32)]` and its discriminants start at 1.
-- `NlSocket::recv`, and so its `Read` implementation, only returns datagrams the kernel sent: a datagram from another netlink port is dropped and reading goes on.
-Use `NlSocket::recv_from` to receive from other processes, for instance on `NETLINK_USERSOCK`.
+- **Behavior change:** `NlSocket::recv`, and so its `Read` implementation, only returns datagrams the kernel sent: a datagram from another netlink port is silently dropped and reading goes on.
+Code that reads datagrams from non-kernel senders, such as `NETLINK_USERSOCK` peers or udev events on `NETLINK_KOBJECT_UEVENT` multicast group 2, no longer receives them through `recv` or `Read` and must use `NlSocket::recv_from`.
 
 ### ⛑️ Fixed
 
