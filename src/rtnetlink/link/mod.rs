@@ -142,6 +142,17 @@ pub mod link_info_attributes {
     pub const IFLA_INFO_SLAVE_DATA: u16 = 5;
 }
 
+/// kind of a link, read from the nested `IFLA_LINKINFO` attribute
+///
+/// other nested attributes (`IFLA_INFO_DATA`, `IFLA_INFO_SLAVE_DATA`, ...) are skipped
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkInfo {
+    /// `IFLA_INFO_KIND`: the link type, e.g. `bridge`, `tun`, `veth`, `vlan`
+    pub kind: Option<String>,
+    /// `IFLA_INFO_SLAVE_KIND`: the kind of the master device a link is enslaved to, e.g. `bridge`
+    pub slave_kind: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum LinkAttribute {
     Address(Vec<u8>),
@@ -151,6 +162,8 @@ pub enum LinkAttribute {
     Link(u32),
     /// index of the master device (`IFLA_MASTER`), e.g. the bridge or bond the link is enslaved to
     Master(u32),
+    /// link kind and slave kind (`IFLA_LINKINFO`)
+    LinkInfo(LinkInfo),
     Other(u16),
     Weight(u32),
     OperationalState(u8),

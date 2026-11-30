@@ -16,6 +16,7 @@ pub enum GetLinkParseError {
     UnparsableMtu,
     UnparsableLink,
     UnparsableMaster,
+    UnparsableLinkInfo,
     UnparsableWeight,
     UnparsableOperState,
     UnparsableGroup,
@@ -106,6 +107,13 @@ pub fn read_link_attr(
         )
         .map(super::LinkAttribute::Master),
 
+        // the kernel sends IFLA_LINKINFO without NLA_F_NESTED, accept it with the flag too
+        _ if attribute.r#type & !crate::netlink::attr::NLA_F_NESTED
+            == super::link_attributes::IFLA_LINKINFO =>
+        {
+            read_link_info(reader, attribute.len as usize).map(super::LinkAttribute::LinkInfo)
+        }
+
         super::link_attributes::IFLA_WEIGHT => crate::netlink::attr::recover_read(
             reader,
             attribute.len as usize,
@@ -135,6 +143,48 @@ pub fn read_link_attr(
             Ok(super::LinkAttribute::Other(other))
         }
     }
+}
+
+/// one attribute nested in `IFLA_LINKINFO`, `None` for those [`super::LinkInfo`] does not keep
+fn read_link_info_attr<R: std::io::Read>(
+    reader: &mut R,
+    attribute: crate::netlink::attr::NlAttribute,
+) -> Result<Option<(u16, String)>, crate::ResponseError<GetLinkParseError>> {
+    let r#type = attribute.r#type;
+    match r#type {
+        super::link_info_attributes::IFLA_INFO_KIND
+        | super::link_info_attributes::IFLA_INFO_SLAVE_KIND => crate::netlink::attr::recover_read(
+            reader,
+            attribute.len as usize,
+            crate::netlink::attr::read_string_attr,
+            crate::ResponseError::ProtocolParse(GetLinkParseError::UnparsableLinkInfo),
+        )
+        .map(|kind| Some((r#type, kind))),
+        _ => {
+            crate::netlink::utils::skip_n_bytes(reader, attribute.len as usize)?;
+            Ok(None)
+        }
+    }
+}
+
+/// read the payload of a nested `IFLA_LINKINFO` attribute
+pub fn read_link_info<R: std::io::Read>(
+    reader: &mut R,
+    len: usize,
+) -> Result<super::LinkInfo, crate::ResponseError<GetLinkParseError>> {
+    let mut link_info = super::LinkInfo::default();
+
+    for nested in crate::netlink::attr::NlAttributeIter::new(reader, read_link_info_attr, len) {
+        match nested?? {
+            Some((super::link_info_attributes::IFLA_INFO_KIND, kind)) => {
+                link_info.kind = Some(kind)
+            }
+            Some((_, slave_kind)) => link_info.slave_kind = Some(slave_kind),
+            None => {}
+        }
+    }
+
+    Ok(link_info)
 }
 
 pub fn read_link_msg(
@@ -264,6 +314,75 @@ mod tests {
         let mut reader = bytes;
         <GetAllLinkMsgBuilder<'_, Vec<u8>> as MessageBuilder>::parse_response(&mut reader)
             .expect("dump should parse")
+    }
+
+    #[test]
+    fn dump_reads_link_kind() {
+        use super::super::link_info_attributes::{
+            IFLA_INFO_DATA, IFLA_INFO_KIND, IFLA_INFO_SLAVE_KIND,
+        };
+        use crate::netlink::attr::NlAttribute;
+
+        // IFLA_LINKINFO { IFLA_INFO_KIND "bridge", IFLA_INFO_DATA { u32 }, IFLA_INFO_SLAVE_KIND "bond" }
+        let mut nested = Vec::new();
+        write_string_attr(&mut nested, IFLA_INFO_KIND, "bridge").unwrap();
+        let mut data = Vec::new();
+        write_u32_attr(&mut data, 1, 300).unwrap();
+        NlAttribute {
+            len: (NlAttribute::SIZE + data.len()) as u16,
+            r#type: crate::netlink::attr::nl_nest(IFLA_INFO_DATA),
+        }
+        .write(&mut nested)
+        .unwrap();
+        nested.extend(data);
+        write_string_attr(&mut nested, IFLA_INFO_SLAVE_KIND, "bond").unwrap();
+
+        let mut attributes = Vec::new();
+        write_string_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_IFNAME,
+            "br0",
+        )
+        .unwrap();
+        NlAttribute {
+            len: (NlAttribute::SIZE + nested.len()) as u16,
+            r#type: super::super::link_attributes::IFLA_LINKINFO,
+        }
+        .write(&mut attributes)
+        .unwrap();
+        attributes.extend(nested);
+        write_u32_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_MTU,
+            1500,
+        )
+        .unwrap();
+
+        let mut bytes = link_message(3, &attributes);
+        bytes.extend(done_message());
+
+        let links = parse_dump(&bytes);
+        assert_eq!(links.len(), 1);
+        let link_info = links[0].attributes.iter().find_map(|a| match a {
+            super::super::LinkAttribute::LinkInfo(link_info) => Some(link_info),
+            _ => None,
+        });
+        assert_eq!(
+            link_info,
+            Some(&super::super::LinkInfo {
+                kind: Some("bridge".to_string()),
+                slave_kind: Some("bond".to_string()),
+            }),
+            "IFLA_LINKINFO not parsed: {:?}",
+            links[0].attributes
+        );
+        // the attribute after IFLA_LINKINFO is still read at the right offset
+        assert!(
+            links[0]
+                .attributes
+                .iter()
+                .any(|a| matches!(a, super::super::LinkAttribute::Mtu(1500)))
+        );
     }
 
     #[test]
