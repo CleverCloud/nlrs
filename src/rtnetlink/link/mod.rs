@@ -13,6 +13,9 @@ mod state;
 pub mod veth;
 pub mod vlan;
 
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
+
 pub use add::*;
 pub use del::*;
 pub use get::*;
