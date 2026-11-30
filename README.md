@@ -1,5 +1,7 @@
 # nlrs
 
+[![CI](https://github.com/CleverCloud/nlrs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CleverCloud/nlrs/actions/workflows/ci.yml)
+
 A minimal rust crate for simple and efficient Netlink requests
 
 ## Overview

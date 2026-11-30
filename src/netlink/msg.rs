@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /// header of a netlink message
-/// ```
+/// ```text
 /// <------------------ 4 bytes -------------------->
 /// |-----------------------------------------------|
 /// |      Message length (including header)        |

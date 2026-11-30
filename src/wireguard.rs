@@ -10,10 +10,11 @@
 //!
 //! ## Getting started
 //!
-//! Here is an example to setup and see the configuration of a WireGuard interface:
+//! Here is an example to setup and see the configuration of a WireGuard interface.
+//! It is not run as a test: it creates an interface, which needs root or CAP_NET_ADMIN,
+//! and it unwraps the wireguard family lookup, which fails where the module is absent.
 //!
-//! ```rust
-//! use base64::{Engine, prelude::BASE64_STANDARD};
+//! ```rust,no_run
 //! use nlrs::{
 //!     genetlink::socket::{GenericNetlinkSocket, GenericRequestBuilder},
 //!     netlink::socket::NlSocketType,
@@ -45,21 +46,20 @@
 //!     cidr: 32,
 //! };
 //!
-//! let peer_config = WireguardPeerConfig::add(
-//!     BASE64_STANDARD
-//!         .decode("081akZ7xT6T7b0wwi4UGhoqBb+JnWf2RqOCi1GHmtAU=")
-//!         .unwrap()
-//!         .try_into()
-//!         .unwrap(),
-//!     vec![allowed_ip],
-//! );
+//! // base64 "081akZ7xT6T7b0wwi4UGhoqBb+JnWf2RqOCi1GHmtAU="
+//! let peer_public_key = [
+//!     211, 205, 90, 145, 158, 241, 79, 164, 251, 111, 76, 48, 139, 133, 6, 134, 138, 129, 111,
+//!     226, 103, 89, 253, 145, 168, 224, 162, 212, 97, 230, 180, 5,
+//! ];
+//! let peer_config = WireguardPeerConfig::add(peer_public_key, vec![allowed_ip]);
 //!
+//! // base64 "MI9OcqwtGwQoBjKvVyN1vDBbNynUz2xyEryz0fOdUUc="
+//! let private_key = [
+//!     48, 143, 78, 114, 172, 45, 27, 4, 40, 6, 50, 175, 87, 35, 117, 188, 48, 91, 55, 41, 212,
+//!     207, 108, 114, 18, 188, 179, 209, 243, 157, 81, 71,
+//! ];
 //! let wg_config = WireguardConfig {
-//!     private_key: BASE64_STANDARD
-//!         .decode("MI9OcqwtGwQoBjKvVyN1vDBbNynUz2xyEryz0fOdUUc=")
-//!         .unwrap()
-//!         .try_into()
-//!         .unwrap(),
+//!     private_key,
 //!     listen_port: 0,
 //!     peers: vec![peer_config],
 //! };

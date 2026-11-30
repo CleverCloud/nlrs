@@ -53,6 +53,7 @@ A string attribute with no payload is reported as unparsable, like any other att
 A socket opened with `NlSocket::open` or `NetlinkSocket::new_vectored` is blocking, and a `recv` on it blocked the runtime worker instead of returning `WouldBlock`.
 - Parsing a reply that carries `NLM_F_DUMP_INTR` now returns `NlMsgHeaderParseError::DumpInterrupted` and stops, instead of returning an interrupted, inconsistent dump as complete. The error is retryable: discard what was read and send the dump request again.
 - An `NLMSG_ERROR` message too short to hold its header or its error code is reported as an `Io` error instead of underflowing its length.
+- The WireGuard getting-started example no longer imports the `base64` crate, which is not a dependency, so it compiles. It is now `no_run` because it needs root or CAP_NET_ADMIN, and the `NlMsgHeader` layout diagram is no longer compiled as Rust.
 
 ## 0.2.5 - 2026-11-25
 
