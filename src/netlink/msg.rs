@@ -222,7 +222,23 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
                     None
                 }
             }
-            _ => unimplemented!(),
+            Ok(NlMsgHeaderType::NlmsgNoop) => {
+                let Some(remaining_bytes) = (header.len as usize).checked_sub(NlMsgHeader::SIZE)
+                else {
+                    return Some(Err(NlMsgHeaderParseError::Io(
+                        std::io::ErrorKind::InvalidData.into(),
+                    )));
+                };
+
+                if let Err(err) = super::utils::skip_n_bytes(self.reader, remaining_bytes)
+                    .map_err(NlMsgHeaderParseError::Io)
+                {
+                    return Some(Err(err));
+                }
+
+                // nothing to report, continue with the next message
+                self.next()
+            }
         }
     }
 }
@@ -306,4 +322,131 @@ pub mod flags {
     pub const NLM_F_CAPPED: u16 = 0x100;
     /// extended ACK TVLs were included
     pub const NLM_F_ACK_TLVS: u16 = 0x200;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// a netlink message whose header declares `len`, followed by `payload`
+    fn message_with_len(r#type: u16, len: u32, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&len.to_ne_bytes());
+        bytes.extend_from_slice(&r#type.to_ne_bytes());
+        bytes.extend_from_slice(&0u16.to_ne_bytes()); // flags
+        bytes.extend_from_slice(&0u32.to_ne_bytes()); // seq
+        bytes.extend_from_slice(&0u32.to_ne_bytes()); // pid
+        bytes.extend_from_slice(payload);
+        bytes
+    }
+
+    /// a well-formed netlink message carrying `payload`
+    fn message(r#type: u16, payload: &[u8]) -> Vec<u8> {
+        message_with_len(r#type, (NlMsgHeader::SIZE + payload.len()) as u32, payload)
+    }
+
+    /// an NLMSG_ERROR message carrying `error` and a zeroed copy of the request header
+    fn error_message(error: i32) -> Vec<u8> {
+        let mut payload = error.to_le_bytes().to_vec();
+        payload.extend_from_slice(&[0u8; NlMsgHeader::SIZE]);
+        message(types::NLMSG_ERROR, &payload)
+    }
+
+    fn read_payload(reader: &mut &[u8], len: usize) -> Vec<u8> {
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).unwrap();
+        payload
+    }
+
+    fn parse(bytes: &[u8]) -> Vec<Result<Vec<u8>, NlMsgHeaderParseError>> {
+        let mut reader = bytes;
+        NlMsgIter::new(&mut reader, read_payload).collect()
+    }
+
+    #[test]
+    fn noop_is_skipped_before_data() {
+        let mut bytes = message(types::NLMSG_NOOP, &[]);
+        bytes.extend(message(NLMSG_MIN_TYPE, &[1, 2, 3, 4]));
+        bytes.extend(message(types::NLMSG_DONE, &[0; 4]));
+
+        let replies = parse(&bytes);
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(&replies[0], Ok(payload) if payload == &[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn noop_payload_is_skipped() {
+        let mut bytes = message(types::NLMSG_NOOP, &[0xff; 4]);
+        bytes.extend(message(NLMSG_MIN_TYPE, &[1, 2, 3, 4]));
+        bytes.extend(message(types::NLMSG_DONE, &[0; 4]));
+
+        let replies = parse(&bytes);
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(&replies[0], Ok(payload) if payload == &[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn noop_consecutive_are_skipped() {
+        let mut bytes = message(types::NLMSG_NOOP, &[]);
+        bytes.extend(message(types::NLMSG_NOOP, &[0xff; 8]));
+        bytes.extend(message(NLMSG_MIN_TYPE, &[1, 2, 3, 4]));
+        bytes.extend(message(types::NLMSG_DONE, &[0; 4]));
+
+        let replies = parse(&bytes);
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(&replies[0], Ok(payload) if payload == &[1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn noop_before_done_ends_iteration() {
+        let mut bytes = message(types::NLMSG_NOOP, &[]);
+        bytes.extend(message(types::NLMSG_DONE, &[0; 4]));
+
+        assert!(parse(&bytes).is_empty());
+    }
+
+    #[test]
+    fn noop_before_ack_validates() {
+        let mut bytes = message(types::NLMSG_NOOP, &[]);
+        bytes.extend(error_message(0));
+
+        assert!(validate_ack(&mut bytes.as_slice()).is_ok());
+    }
+
+    #[test]
+    fn noop_before_error_reports_error() {
+        let mut bytes = message(types::NLMSG_NOOP, &[]);
+        bytes.extend(error_message(-1));
+
+        let replies = parse(&bytes);
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(replies[0], Err(NlMsgHeaderParseError::Netlink(1))));
+    }
+
+    #[test]
+    fn noop_shorter_than_header_is_invalid_data() {
+        let bytes = message_with_len(types::NLMSG_NOOP, NlMsgHeader::SIZE as u32 - 1, &[]);
+
+        let mut reader = bytes.as_slice();
+        let reply = NlMsgIter::new(&mut reader, read_payload).next();
+        assert!(matches!(
+            reply,
+            Some(Err(NlMsgHeaderParseError::Io(ref error)))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+    }
+
+    #[test]
+    fn noop_at_end_of_reader_reports_eof() {
+        let bytes = message(types::NLMSG_NOOP, &[]);
+
+        let mut reader = bytes.as_slice();
+        let reply = NlMsgIter::new(&mut reader, read_payload).next();
+        assert!(matches!(
+            reply,
+            Some(Err(NlMsgHeaderParseError::Io(ref error)))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
 }
