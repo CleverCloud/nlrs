@@ -143,6 +143,11 @@ where
     /// arriving later is dropped by the sequence number check of the next request's
     /// `receive`. the timeout applies to each wait for a datagram, and starts again after an
     /// interrupted one.
+    ///
+    /// datagrams are read into a [`crate::netlink::socket::NL_SOCKET_DUMP_SIZE`] buffer, grown
+    /// to the length of a larger datagram the socket reports with a
+    /// [`crate::netlink::socket::DatagramTooLarge`] error, as the [`Read`] implementation of
+    /// [`NlSocket`] does. that error must leave the datagram queued, as [`Read::read`] requires.
     pub fn receive(&mut self) -> Result<usize, std::io::Error> {
         // clearing receiving buffer
         self.rcv_buffer.seek(SeekFrom::Start(0))?;
@@ -158,7 +163,10 @@ where
                 // a signal interrupted the wait before any datagram was consumed: reading again
                 // keeps the part of the reply already received
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    grow_datagram_buffer(&mut datagram, error)?;
+                    continue;
+                }
             };
             if read_bytes == 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
@@ -175,6 +183,26 @@ where
                 return Ok(parsed);
             }
         }
+    }
+}
+
+/// grow `datagram` to the length of a datagram that did not fit in it, or return `error`
+///
+/// a failing read consumes nothing, so the next read gets the same datagram whole
+fn grow_datagram_buffer(
+    datagram: &mut Vec<u8>,
+    error: std::io::Error,
+) -> Result<(), std::io::Error> {
+    let too_large = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<crate::netlink::socket::DatagramTooLarge>());
+    match too_large {
+        // a length that would not grow the buffer would make the caller read again forever
+        Some(too_large) if too_large.datagram_len > datagram.len() => {
+            datagram.resize(too_large.datagram_len, 0);
+            Ok(())
+        }
+        _ => Err(error),
     }
 }
 
@@ -461,6 +489,12 @@ where
     /// [`NlSocket::set_receive_timeout`] does not apply: wrap this call in
     /// `tokio::time::timeout` instead. A reply arriving after the timeout is dropped by
     /// the sequence number check of the next request's `receive`.
+    ///
+    /// a datagram larger than [`crate::netlink::socket::NL_SOCKET_DUMP_SIZE`] is read whole,
+    /// see [`NetlinkSocket::receive`]
+    ///
+    /// a socket error, such as the `ENOBUFS` the kernel sets when it cannot allocate a reply,
+    /// is returned, even with nothing queued
     pub async fn receive(&mut self) -> Result<usize, std::io::Error> {
         use std::io::{Seek, SeekFrom};
 
@@ -473,14 +507,26 @@ where
         let mut total_read_bytes = 0;
         let mut datagram = vec![0; crate::netlink::socket::NL_SOCKET_DUMP_SIZE];
         loop {
-            let mut guard = self.socket.readable_mut().await?;
+            // epoll reports a socket error with nothing queued, such as the ENOBUFS the kernel
+            // sets when it cannot allocate a reply, as EPOLLERR only, which tokio does not count
+            // as readable: without the error interest, receive would wait for it forever
+            let mut guard = self
+                .socket
+                .ready_mut(tokio::io::Interest::READABLE | tokio::io::Interest::ERROR)
+                .await?;
 
             // read response into buffer at the correct offset
             let read_bytes = match guard.try_io(|socket| {
                 let inner_socket = socket.get_mut();
                 inner_socket.socket.read(&mut datagram)
             }) {
-                Ok(result) => result?,
+                Ok(Ok(read_bytes)) => read_bytes,
+                // a datagram too large for the buffer is still queued and the readiness kept:
+                // the next read gets it. any other error, a socket error included, is returned
+                Ok(Err(error)) => {
+                    grow_datagram_buffer(&mut datagram, error)?;
+                    continue;
+                }
                 Err(_would_block) => continue,
             };
 

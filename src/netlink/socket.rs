@@ -139,6 +139,10 @@ pub const SOCK_NONBLOCK: i32 = 0x4000;
 pub const SOCK_NONBLOCK: i32 = 0x0800;
 
 pub const NL_SOCKET_DUMP_SIZE: usize = i16::MAX as usize + 1;
+/// leave the datagram queued (`MSG_PEEK` from `<sys/socket.h>`)
+const MSG_PEEK: c_int = 0x2;
+/// return the real length of the datagram, even past the buffer (`MSG_TRUNC` from `<sys/socket.h>`)
+const MSG_TRUNC: c_int = 0x20;
 // TODO NL_SOCKET_BUFFER_SIZE (sysconf(_SC_PAGESIZE) < 8192L ? sysconf(_SC_PAGESIZE) : 8192L)
 
 #[allow(non_camel_case_types)]
@@ -251,6 +255,68 @@ impl From<NlSocketFromFdError> for NlSocketError {
     /// keep the reason only, closing the refused descriptor
     fn from(error: NlSocketFromFdError) -> Self {
         error.error
+    }
+}
+
+/// a datagram did not fit in the buffer given to receive it
+///
+/// it is the payload of the [`std::io::ErrorKind::InvalidInput`] error returned by
+/// [`NlSocket::recv_from`], [`NlSocket::recv`] and the [`Read`] implementation of [`NlSocket`].
+/// whether the datagram is lost depends on the call: see their documentation.
+///
+/// ```
+/// use nlrs::netlink::socket::DatagramTooLarge;
+///
+/// fn needed_buffer_len(error: &std::io::Error) -> Option<usize> {
+///     let too_large = error.get_ref()?.downcast_ref::<DatagramTooLarge>()?;
+///     Some(too_large.datagram_len)
+/// }
+///
+/// let error = std::io::Error::from(DatagramTooLarge {
+///     datagram_len: 40000,
+///     buffer_len: 32768,
+/// });
+/// assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+/// assert_eq!(needed_buffer_len(&error), Some(40000));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatagramTooLarge {
+    /// length of the datagram
+    pub datagram_len: usize,
+    /// length of the buffer it did not fit in
+    pub buffer_len: usize,
+}
+
+impl DatagramTooLarge {
+    /// `datagram_len`, or an error if it does not fit in `buffer_len`
+    fn check(datagram_len: usize, buffer_len: usize) -> Result<usize, std::io::Error> {
+        if datagram_len > buffer_len {
+            Err(Self {
+                datagram_len,
+                buffer_len,
+            }
+            .into())
+        } else {
+            Ok(datagram_len)
+        }
+    }
+}
+
+impl core::fmt::Display for DatagramTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "netlink datagram of {} bytes does not fit in a buffer of {} bytes",
+            self.datagram_len, self.buffer_len
+        )
+    }
+}
+
+impl core::error::Error for DatagramTooLarge {}
+
+impl From<DatagramTooLarge> for std::io::Error {
+    fn from(error: DatagramTooLarge) -> Self {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
     }
 }
 
@@ -536,13 +602,15 @@ impl NlSocket {
     /// with a receive timeout set by [`NlSocket::set_receive_timeout`], it fails with
     /// [`std::io::ErrorKind::WouldBlock`] (`EAGAIN`) when no datagram comes in time.
     ///
-    /// be carefull, you must provide a big enough buffer, otherwise, you will lost part of a message
+    /// a datagram from the kernel larger than `buffer` is lost and reported with a
+    /// [`DatagramTooLarge`] error, see [`NlSocket::recv_from`]. a datagram from another port
+    /// is dropped whatever its size, without an error.
     pub fn recv(&self, buffer: &mut [u8]) -> Result<usize, std::io::Error> {
         loop {
-            let (len, sender) = self.recv_from(buffer)?;
+            let (len, sender) = self.recv_datagram(buffer, 0)?;
             // the kernel sends from port 0
             if sender.pid == 0 {
-                return Ok(len);
+                return DatagramTooLarge::check(len, buffer.len());
             }
         }
     }
@@ -555,8 +623,25 @@ impl NlSocket {
     /// with a receive timeout set by [`NlSocket::set_receive_timeout`], it fails with
     /// [`std::io::ErrorKind::WouldBlock`] (`EAGAIN`) when no datagram comes in time.
     ///
-    /// be carefull, you must provide a big enough buffer, otherwise, you will lost part of a message
+    /// a datagram larger than `buffer` makes it fail with an [`std::io::ErrorKind::InvalidInput`]
+    /// error whose payload is a [`DatagramTooLarge`], giving both lengths. the datagram is
+    /// consumed anyway: the kernel copies what fits and discards the rest, so it cannot be read
+    /// again. the [`Read`] implementation of [`NlSocket`] leaves such a datagram queued instead.
     pub fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, sockaddr_nl), std::io::Error> {
+        let (len, sender) = self.recv_datagram(buffer, 0)?;
+        Ok((DatagramTooLarge::check(len, buffer.len())?, sender))
+    }
+
+    /// receive a datagram with `flags`, returning its full length and its sender
+    ///
+    /// with `MSG_TRUNC`, netlink returns the length of the datagram even when it is longer
+    /// than `buffer`: only `buffer.len()` bytes are copied, and the rest is lost unless
+    /// `MSG_PEEK` left the datagram queued.
+    fn recv_datagram(
+        &self,
+        buffer: &mut [u8],
+        flags: c_int,
+    ) -> Result<(usize, sockaddr_nl), std::io::Error> {
         const RECV_ERR: usize = -1isize as usize;
         let mut sender = sockaddr_nl {
             family: 0,
@@ -571,7 +656,7 @@ impl NlSocket {
                 self.fd.as_raw_fd(),
                 std::ptr::from_mut(buffer).cast(),
                 buffer.len(),
-                0,
+                flags | MSG_TRUNC,
                 std::ptr::from_mut(&mut sender),
                 std::ptr::from_mut(&mut sender_len),
             ) {
@@ -696,10 +781,50 @@ impl Write for NlSocket {
 impl Read for NlSocket {
     /// recieve bytes the kernel sent to a netlink socket, see [`NlSocket::recv`]
     ///
-    /// be carefull, you must provide a big enough buffer, otherwise, you will lost part of a message
-    #[inline]
+    /// unlike [`NlSocket::recv`], a datagram from the kernel larger than `buf` stays queued:
+    /// the error is a [`DatagramTooLarge`] giving its length, and the next read with a buffer
+    /// at least that large receives it. the datagram is sized first (`MSG_PEEK | MSG_TRUNC`),
+    /// so each read makes one more system call than [`NlSocket::recv`].
+    ///
+    /// sizing and receiving are two calls: another reader of the descriptor, such as a
+    /// duplicate or a forked process, can take the datagram in between. a larger datagram
+    /// received instead, or a datagram from the kernel dropped in place of one from another
+    /// port, is lost, and reported with an [`std::io::ErrorKind::Other`] error.
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.recv(buf)
+        // a failing read must not consume bytes (see Read::read), and recv would lose the datagram
+        loop {
+            let (len, sender) = self.recv_datagram(&mut [], MSG_PEEK)?;
+            if sender.pid != 0 {
+                // dropped as recv does, whatever its size. the receive queue is first in, first
+                // out, so this is the datagram just peeked, unless another reader of the
+                // descriptor (a duplicate, or a forked process) took it meanwhile: the next one
+                // is then dropped instead, and a kernel datagram must not vanish silently
+                let (len, sender) = self.recv_datagram(&mut [], 0)?;
+                if sender.pid == 0 {
+                    return Err(std::io::Error::other(format!(
+                        "netlink datagram of {len} bytes from the kernel was lost: another \
+                         reader of the descriptor took the datagram from another port before it"
+                    )));
+                }
+                continue;
+            }
+            DatagramTooLarge::check(len, buf.len())?;
+            // as above, recv gets the datagram just sized unless another reader took it. a
+            // larger one received instead is lost: report it with an error that does not ask
+            // for a larger buffer, since the next read would not get that datagram
+            return self.recv(buf).map_err(|error| {
+                match error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<DatagramTooLarge>())
+                {
+                    Some(too_large) => std::io::Error::other(format!(
+                        "{too_large}, and was lost: another reader of the descriptor took \
+                         the datagram sized before it"
+                    )),
+                    None => error,
+                }
+            });
+        }
     }
 }
 

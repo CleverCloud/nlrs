@@ -19,7 +19,7 @@ optional = true
 default-features = false
 
 [dev-dependencies]
-tokio = { version = "^1.54.1", default-features = false, features = ["rt", "sync"] }
+tokio = { version = "^1.54.1", default-features = false, features = ["rt", "sync", "time"] }
 
 [features]
 default = []
