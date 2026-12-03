@@ -398,14 +398,16 @@ impl<'a, Buffer: std::io::Write> NewServiceMessageBuilder<'a, Buffer> {
         protocol: super::Protocol,
     ) -> Self {
         let mut address_buffer = [0u8; 16];
-        let address_family = match service_address.ip() {
+        // ipvsadm's defaults: a /32 mask for ipv4, a /128 prefix length for ipv6, which the
+        // kernel requires to be within 1..=128 for an ipv6 service
+        let (address_family, netmask) = match service_address.ip() {
             std::net::IpAddr::V4(ipv4_addr) => {
                 _ = &mut address_buffer[0..4].copy_from_slice(&ipv4_addr.octets());
-                super::IpFamily::AF_INET
+                (super::IpFamily::AF_INET, [0xff, 0xff, 0xff, 0xff])
             }
             std::net::IpAddr::V6(ipv6_addr) => {
                 _ = &mut address_buffer.copy_from_slice(&ipv6_addr.octets());
-                super::IpFamily::AF_INET6
+                (super::IpFamily::AF_INET6, 128u32.to_ne_bytes())
             }
         };
 
@@ -423,7 +425,7 @@ impl<'a, Buffer: std::io::Write> NewServiceMessageBuilder<'a, Buffer> {
             sched_name: String::from(DEFAULT_SCHED_NAME),
             flags: 0,
             timeout: 0,
-            netmask: [0xff, 0xff, 0xff, 0xff],
+            netmask,
         }
     }
 
@@ -436,7 +438,8 @@ impl<'a, Buffer: std::io::Write> NewServiceMessageBuilder<'a, Buffer> {
     /// set ipvs service network mask
     ///
     /// the kernel takes these 4 bytes as they are: the mask octets for an ipv4 service,
-    /// the prefix length as `u32::to_ne_bytes` for ipv6
+    /// the prefix length as `u32::to_ne_bytes` for ipv6. It defaults to `255.255.255.255` for
+    /// an ipv4 service and to a `/128` prefix for an ipv6 one
     #[inline]
     pub fn set_netmask(&mut self, netmask: [u8; 4]) {
         self.netmask = netmask;
@@ -694,6 +697,37 @@ mod tests {
             let attributes = read_get_service_msg(&mut bytes.as_slice(), bytes.len())
                 .expect("service should parse");
             assert_eq!(attributes, [ServiceAttribute::Netmask(netmask)]);
+        }
+    }
+
+    #[test]
+    fn new_service_defaults_netmask_by_family() {
+        // ip_vs_add_service rejects an ipv6 service whose prefix length is not within 1..=128
+        for (address, netmask) in [
+            ("192.0.2.1:80", [0xff, 0xff, 0xff, 0xff]),
+            ("[2001:db8::1]:80", 128u32.to_ne_bytes()),
+        ] {
+            let mut buffer = Vec::new();
+            let builder = NewServiceMessageBuilder::new_with_default(
+                &mut buffer,
+                NlMsgHeader::new_with_seq_and_pid(0, 0),
+                address.parse().unwrap(),
+                super::super::Protocol::TCP,
+            );
+            let (buffer, _) = builder.build().expect("build should succeed");
+
+            // the netmask is the last attribute of the request
+            let mut attribute = Vec::new();
+            write_array_attr(
+                &mut attribute,
+                service_attributes::IPVS_SVC_ATTR_NETMASK,
+                netmask,
+            )
+            .unwrap();
+            assert!(
+                buffer.ends_with(&attribute),
+                "{address}: expected netmask {netmask:?}"
+            );
         }
     }
 
