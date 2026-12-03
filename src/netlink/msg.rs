@@ -188,22 +188,14 @@ impl core::error::Error for NlMsgHeaderParseError {}
 
 /// iterator over the messages of a netlink reply, each payload read by `payload_parser`
 ///
-/// the iteration ends at `NLMSG_DONE` or at an acknowledgement. A warning the kernel
-/// sends with a successful end of dump (`NLMSGERR_ATTR_MSG`) is not reported.
+/// the iteration ends at `NLMSG_DONE`, at an acknowledgement, or after the first error.
+/// A warning the kernel sends with a successful end of dump (`NLMSGERR_ATTR_MSG`) is
+/// not reported.
 pub struct NlMsgIter<'a, R: std::io::Read, O> {
     pub reader: &'a mut R,
     pub payload_parser: fn(&mut R, usize) -> O,
+    /// set once an error has been returned: the iteration ends there
     pub has_parsed_error: bool,
-}
-
-impl<'a, R: std::io::Read, O> NlMsgIter<'a, R, O> {
-    pub fn new(reader: &'a mut R, payload_parser: fn(&mut R, usize) -> O) -> Self {
-        Self {
-            reader,
-            payload_parser,
-            has_parsed_error: false,
-        }
-    }
 }
 
 impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
@@ -214,6 +206,27 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
             return None;
         }
 
+        let item = self.next_message();
+        // after an error the reader may be anywhere in a message, or at the end of a
+        // truncated stream: nothing after it can be parsed, so the iteration ends
+        if matches!(item, Some(Err(_))) {
+            self.has_parsed_error = true;
+        }
+        item
+    }
+}
+
+impl<'a, R: std::io::Read, O> NlMsgIter<'a, R, O> {
+    pub fn new(reader: &'a mut R, payload_parser: fn(&mut R, usize) -> O) -> Self {
+        Self {
+            reader,
+            payload_parser,
+            has_parsed_error: false,
+        }
+    }
+
+    /// read the next message, skipping `NLMSG_NOOP` ones
+    fn next_message(&mut self) -> Option<Result<O, NlMsgHeaderParseError>> {
         loop {
             let header =
                 match NlMsgHeader::read(&mut self.reader).map_err(NlMsgHeaderParseError::Io) {
@@ -223,14 +236,12 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
             // checked on every message, NLMSG_NOOP included: the flag states
             // that the whole dump is inconsistent, whatever message carries it
             if header.flags & flags::NLM_F_DUMP_INTR != 0 {
-                self.has_parsed_error = true;
                 return Some(Err(NlMsgHeaderParseError::DumpInterrupted));
             }
             return match header.parse_type() {
                 Err(_) => {
                     let Some(payload_len) = (header.len as usize).checked_sub(NlMsgHeader::SIZE)
                     else {
-                        self.has_parsed_error = true;
                         return Some(Err(NlMsgHeaderParseError::Io(std::io::Error::from(
                             std::io::ErrorKind::InvalidData,
                         ))));
@@ -242,12 +253,10 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
                     // the reader is at the next message whatever the outcome. On a
                     // complete dump, a warning sent with it (NLMSGERR_ATTR_MSG on
                     // success) has nowhere to go and is dropped
-                    let item = match read_done_payload(self.reader, &header) {
+                    match read_done_payload(self.reader, &header) {
                         Ok((status, ext_ack)) => status_item(status, ext_ack),
                         Err(err) => Some(Err(NlMsgHeaderParseError::Io(err))),
-                    };
-                    self.has_parsed_error = item.is_some();
-                    item
+                    }
                 }
                 Ok(NlMsgHeaderType::NlmsgOverrun) => Some(Err(NlMsgHeaderParseError::DataLoss)),
                 Ok(NlMsgHeaderType::NlmsgError) => {
@@ -257,19 +266,16 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
                         .checked_sub(NlMsgHeader::SIZE + 4)
                         .is_none()
                     {
-                        self.has_parsed_error = true;
                         return Some(Err(NlMsgHeaderParseError::Io(std::io::Error::from(
                             std::io::ErrorKind::InvalidData,
                         ))));
                     }
 
                     // a code of 0 is an ACK message
-                    let item = match read_error_payload(self.reader, &header) {
+                    match read_error_payload(self.reader, &header) {
                         Ok((code, ext_ack)) => status_item(code, ext_ack),
-                        Err(err) => return Some(Err(NlMsgHeaderParseError::Io(err))),
-                    };
-                    self.has_parsed_error = item.is_some();
-                    item
+                        Err(err) => Some(Err(NlMsgHeaderParseError::Io(err))),
+                    }
                 }
                 Ok(NlMsgHeaderType::NlmsgNoop) => {
                     let Some(remaining_bytes) =
@@ -1146,5 +1152,37 @@ mod tests {
         );
 
         assert_invalid_data(&parse(&[done, NEXT_MESSAGE.to_vec()].concat()));
+    }
+
+    #[test]
+    fn iteration_ends_after_any_error() {
+        let data = message(NLMSG_MIN_TYPE, &[1, 2, 3, 4]);
+        let cases = [
+            ("header cut short", data[..8].to_vec()),
+            ("error payload cut short", error_message(-1)[..18].to_vec()),
+            (
+                "noop payload cut short",
+                message(types::NLMSG_NOOP, &[0; 8])[..20].to_vec(),
+            ),
+            (
+                "noop shorter than header",
+                message_with_len(types::NLMSG_NOOP, 0, NlMsgHeader::SIZE as u32 - 1, &[]),
+            ),
+            ("overrun", message(types::NLMSG_OVERRUN, &[])),
+        ];
+
+        for (case, bytes) in cases {
+            let bytes = [data.clone(), bytes].concat();
+            let mut reader = bytes.as_slice();
+            // bounded, so a regression fails instead of looping forever
+            let replies: Vec<_> = NlMsgIter::new(&mut reader, read_payload).take(5).collect();
+            assert_eq!(
+                replies.len(),
+                2,
+                "{case}: iteration must stop after the error"
+            );
+            assert!(matches!(&replies[0], Ok(payload) if payload == &[1, 2, 3, 4]));
+            assert!(replies[1].is_err(), "{case}: got {:?}", replies[1]);
+        }
     }
 }
