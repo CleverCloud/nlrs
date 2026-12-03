@@ -132,14 +132,17 @@ where
     /// it is not meant for listening to multicast notifications
     ///
     /// a read failing with [`std::io::ErrorKind::Interrupted`], which a signal handler
-    /// installed without `SA_RESTART`, or any signal when `SO_RCVTIMEO` is set, can cause
+    /// installed without `SA_RESTART`, or any signal when a receive timeout is set, can cause
     /// while it waits for a datagram, is retried, as [`Read::read_exact`] does: the error is
     /// never returned, since calling `receive` again would only read the rest of a dump.
     ///
     /// a signal therefore does not make it return early on a blocking socket. to bound the
-    /// wait, set `SO_RCVTIMEO` on the socket: its expiry still fails with
-    /// [`std::io::ErrorKind::WouldBlock`]. the timeout applies to each wait for a datagram,
-    /// and starts again after an interrupted one.
+    /// wait, set a receive timeout with [`NlSocket::set_receive_timeout`] through the
+    /// `socket` field: when a datagram of the reply does not come in time, it fails with
+    /// [`std::io::ErrorKind::WouldBlock`] (`EAGAIN`) and the request is abandoned: a reply
+    /// arriving later is dropped by the sequence number check of the next request's
+    /// `receive`. the timeout applies to each wait for a datagram, and starts again after an
+    /// interrupted one.
     pub fn receive(&mut self) -> Result<usize, std::io::Error> {
         // clearing receiving buffer
         self.rcv_buffer.seek(SeekFrom::Start(0))?;
@@ -453,6 +456,11 @@ where
     ///
     /// it only reads the replies to the request currently in the sender buffer:
     /// it is not meant for listening to multicast notifications
+    ///
+    /// the socket is non-blocking, so a receive timeout set with
+    /// [`NlSocket::set_receive_timeout`] does not apply: wrap this call in
+    /// `tokio::time::timeout` instead. A reply arriving after the timeout is dropped by
+    /// the sequence number check of the next request's `receive`.
     pub async fn receive(&mut self) -> Result<usize, std::io::Error> {
         use std::io::{Seek, SeekFrom};
 

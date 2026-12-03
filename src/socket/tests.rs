@@ -264,6 +264,47 @@ mod kernel {
         assert!(!links.is_empty());
     }
 
+    #[test]
+    fn receive_times_out_then_answers_the_next_request() {
+        let mut socket =
+            NetlinkSocket::vectored_from_socket(autobound(NlSocketType::NETLINK_ROUTE, 0));
+        let timeout = std::time::Duration::from_millis(50);
+        socket.socket.set_receive_timeout(Some(timeout)).unwrap();
+
+        // no request was sent, so no reply comes
+        let start = std::time::Instant::now();
+        let error = socket.receive().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= timeout, "returned after {elapsed:?}");
+        assert!(elapsed < 100 * timeout, "returned after {elapsed:?}");
+
+        let request: GetAllLinkMsgBuilder<_> = socket.message_builder(());
+        let links = RequestBuilder::call(request).unwrap();
+        assert!(!links.is_empty());
+    }
+
+    /// a timeout too long for the `timeval` seconds is capped: wrapped to a negative value,
+    /// the kernel would read it as no wait at all and the receive would fail at once
+    #[test]
+    fn longest_receive_timeout_waits_for_a_datagram() {
+        let receiver = autobound(NlSocketType::NETLINK_USERSOCK, 0);
+        receiver
+            .set_receive_timeout(Some(std::time::Duration::MAX))
+            .unwrap();
+        let port = receiver.socket_address.pid;
+        let datagram = ack(1, 0);
+
+        // receive in a thread, so a failed send fails the test instead of blocking it
+        let receiving = std::thread::spawn(move || receiver.recv_from(&mut [0; 64]));
+        let sender = NlSocket::open(NlSocketType::NETLINK_USERSOCK).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        send_to(&sender, port, &datagram);
+
+        let (len, _) = receiving.join().unwrap().unwrap();
+        assert_eq!(len, datagram.len());
+    }
+
     #[cfg(feature = "tokio-socket")]
     #[test]
     fn async_receive_skips_the_reply_to_an_earlier_request() {
