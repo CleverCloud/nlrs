@@ -581,14 +581,18 @@ impl<'a, Buffer: std::io::Write> GenericMessageBuilder<'a>
         crate::netlink::attr::set_attr_length_aligned(4) + // FWD
         crate::netlink::attr::set_attr_length_aligned(4) + // WEIGHT
         crate::netlink::attr::set_attr_length_aligned(4) + // UTHRESH
-        crate::netlink::attr::set_attr_length_aligned(4); // LTHRESH
+        crate::netlink::attr::set_attr_length_aligned(4) + // LTHRESH
+        crate::netlink::attr::set_attr_length_aligned(1) + // TUN_TYPE
+        crate::netlink::attr::set_attr_length_aligned(2) + // TUN_PORT
+        crate::netlink::attr::set_attr_length_aligned(2); // TUN_FLAGS
 
-        let total_nested_len = crate::netlink::attr::set_attr_length_aligned(SERVICE_NESTED_LEN)
-            + crate::netlink::attr::set_attr_length_aligned(DEST_NESTED_LEN);
+        // the two nests are the whole payload, they are not wrapped in a third attribute
+        const TOTAL_NESTED_LEN: usize =
+            crate::netlink::attr::set_attr_length_aligned(SERVICE_NESTED_LEN)
+                + crate::netlink::attr::set_attr_length_aligned(DEST_NESTED_LEN);
 
-        self.nl_msg_header.set_generic_playload_length(
-            crate::netlink::attr::set_attr_length_aligned(total_nested_len),
-        );
+        self.nl_msg_header
+            .set_generic_playload_length(TOTAL_NESTED_LEN);
         written_bytes += self.nl_msg_header.write(self.buffer)?;
         written_bytes += self.ge_nl_msg_header.write(self.buffer)?;
 
@@ -990,14 +994,18 @@ impl<'a, Buffer: std::io::Write> GenericMessageBuilder<'a>
         crate::netlink::attr::set_attr_length_aligned(4) + // FWD
         crate::netlink::attr::set_attr_length_aligned(4) + // WEIGHT
         crate::netlink::attr::set_attr_length_aligned(4) + // UTHRESH
-        crate::netlink::attr::set_attr_length_aligned(4); // LTHRESH
+        crate::netlink::attr::set_attr_length_aligned(4) + // LTHRESH
+        crate::netlink::attr::set_attr_length_aligned(1) + // TUN_TYPE
+        crate::netlink::attr::set_attr_length_aligned(2) + // TUN_PORT
+        crate::netlink::attr::set_attr_length_aligned(2); // TUN_FLAGS
 
-        let total_nested_len = crate::netlink::attr::set_attr_length_aligned(SERVICE_NESTED_LEN)
-            + crate::netlink::attr::set_attr_length_aligned(DEST_NESTED_LEN);
+        // the two nests are the whole payload, they are not wrapped in a third attribute
+        const TOTAL_NESTED_LEN: usize =
+            crate::netlink::attr::set_attr_length_aligned(SERVICE_NESTED_LEN)
+                + crate::netlink::attr::set_attr_length_aligned(DEST_NESTED_LEN);
 
-        self.nl_msg_header.set_generic_playload_length(
-            crate::netlink::attr::set_attr_length_aligned(total_nested_len),
-        );
+        self.nl_msg_header
+            .set_generic_playload_length(TOTAL_NESTED_LEN);
         written_bytes += self.nl_msg_header.write(self.buffer)?;
         written_bytes += self.ge_nl_msg_header.write(self.buffer)?;
 
@@ -1150,5 +1158,127 @@ mod tests {
                 DestinationAttribute::ActiveConns(4),
             ]
         );
+    }
+
+    fn sample_service() -> super::super::IpvsService {
+        super::super::IpvsService {
+            service_address: "192.0.2.1:80".parse().unwrap(),
+            protocol: super::super::Protocol::TCP,
+        }
+    }
+
+    /// type and payload of each attribute of `bytes`, which must hold whole padded attributes
+    fn split_attributes(mut bytes: &[u8]) -> Vec<(u16, &[u8])> {
+        let mut attributes = Vec::new();
+        while !bytes.is_empty() {
+            let header = NlAttribute::read(&mut bytes).unwrap();
+            let payload_len = (header.len as usize)
+                .checked_sub(NlAttribute::SIZE)
+                .expect("attribute shorter than its header");
+            let (payload, rest) = bytes.split_at(payload_len);
+            attributes.push((header.r#type, payload));
+            let padding =
+                crate::netlink::attr::nl_attr_align(header.len as usize) - header.len as usize;
+            bytes = &rest[padding..];
+        }
+        attributes
+    }
+
+    /// check the lengths of a built new or set destination message and return its
+    /// destination attributes
+    fn full_destination_attributes(bytes: &[u8]) -> Vec<(u16, &[u8])> {
+        let header = NlMsgHeader::read(&mut &bytes[..]).unwrap();
+        assert_eq!(header.len as usize, bytes.len(), "nlmsg_len");
+
+        let payload = &bytes[NlMsgHeader::SIZE + crate::genetlink::msg::GeNlMsgHeader::SIZE..];
+        let nests = split_attributes(payload);
+        let nest_types: Vec<u16> = nests
+            .iter()
+            .map(|(r#type, _)| r#type & !crate::netlink::attr::NLA_F_NESTED)
+            .collect();
+        assert_eq!(
+            nest_types,
+            [
+                super::super::cmd_attributes::IPVS_CMD_ATTR_SERVICE,
+                super::super::cmd_attributes::IPVS_CMD_ATTR_DEST,
+            ]
+        );
+        assert_eq!(split_attributes(nests[0].1).len(), 4, "service attributes");
+
+        let attributes = split_attributes(nests[1].1);
+        let types: Vec<u16> = attributes.iter().map(|(r#type, _)| *r#type).collect();
+        assert_eq!(
+            types,
+            [
+                dest_attributes::IPVS_DEST_ATTR_ADDR_FAMILY,
+                dest_attributes::IPVS_DEST_ATTR_ADDR,
+                dest_attributes::IPVS_DEST_ATTR_PORT,
+                dest_attributes::IPVS_DEST_ATTR_FWD_METHOD,
+                dest_attributes::IPVS_DEST_ATTR_WEIGHT,
+                dest_attributes::IPVS_DEST_ATTR_U_THRESH,
+                dest_attributes::IPVS_DEST_ATTR_L_THRESH,
+                dest_attributes::IPVS_DEST_ATTR_TUN_TYPE,
+                dest_attributes::IPVS_DEST_ATTR_TUN_PORT,
+                dest_attributes::IPVS_DEST_ATTR_TUN_FLAGS,
+            ]
+        );
+        attributes
+    }
+
+    fn attribute_payload<'a>(attributes: &[(u16, &'a [u8])], r#type: u16) -> &'a [u8] {
+        attributes
+            .iter()
+            .find(|(t, _)| *t == r#type)
+            .map(|(_, payload)| *payload)
+            .unwrap()
+    }
+
+    /// check a built destination to 8080 with a GUE tunnel
+    fn assert_tunnel_destination(bytes: &[u8]) {
+        let attributes = full_destination_attributes(bytes);
+        assert_eq!(
+            attribute_payload(&attributes, dest_attributes::IPVS_DEST_ATTR_PORT),
+            [0x1f, 0x90]
+        );
+        assert_eq!(
+            attribute_payload(&attributes, dest_attributes::IPVS_DEST_ATTR_TUN_TYPE),
+            [1]
+        );
+    }
+
+    #[test]
+    fn new_destination_writes_tunnel_attributes_inside_the_nest() {
+        let mut bytes = Vec::new();
+        let mut builder = NewDestinationMessageBuilder::new_with_default(
+            &mut bytes,
+            NlMsgHeader::new_with_seq_and_pid(1, 0),
+            sample_service(),
+            "198.51.100.7:8080".parse().unwrap(),
+        );
+        builder.set_forwarding_method(IpvsForwardMethod::Tunnel);
+        builder.tun_type = 1;
+        builder.tun_port = 6081;
+        let (_, written_bytes) = builder.build().unwrap();
+        assert_eq!(written_bytes, bytes.len());
+
+        assert_tunnel_destination(&bytes);
+    }
+
+    #[test]
+    fn set_destination_writes_tunnel_attributes_inside_the_nest() {
+        let mut bytes = Vec::new();
+        let mut builder = SetDestinationMessageBuilder::new_with_default(
+            &mut bytes,
+            NlMsgHeader::new_with_seq_and_pid(1, 0),
+            sample_service(),
+            "198.51.100.7:8080".parse().unwrap(),
+        );
+        builder.set_forwarding_method(IpvsForwardMethod::Tunnel);
+        builder.tun_type = 1;
+        builder.tun_port = 6081;
+        let (_, written_bytes) = builder.build().unwrap();
+        assert_eq!(written_bytes, bytes.len());
+
+        assert_tunnel_destination(&bytes);
     }
 }
