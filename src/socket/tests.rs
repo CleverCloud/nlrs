@@ -174,6 +174,7 @@ mod kernel {
         netlink::socket::{NlSocket, NlSocketType, sockaddr_nl},
         rtnetlink::link::{GetAllLinkMsgBuilder, SetUpLinkMsgBuilder},
     };
+    use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 
     const SOCK_NONBLOCK: i32 = 0o4000;
 
@@ -204,7 +205,7 @@ mod kernel {
         };
         let sent = unsafe {
             sendto(
-                from.fd,
+                from.as_raw_fd(),
                 datagram.as_ptr(),
                 datagram.len(),
                 0,
@@ -218,6 +219,19 @@ mod kernel {
             "{}",
             std::io::Error::last_os_error()
         );
+    }
+
+    /// what `execute_into_netns_closing_descriptors` needs to keep a socket open, without `unsafe`
+    #[test]
+    fn netlink_socket_lends_its_descriptor() {
+        let socket = NetlinkSocket::vectored_from_socket(
+            NlSocket::open(NlSocketType::NETLINK_ROUTE).unwrap(),
+        );
+        let raw = socket.socket.as_raw_fd();
+        let keep: [BorrowedFd<'_>; 2] = [socket.as_fd(), socket.socket.as_fd()];
+
+        assert!(keep.iter().all(|fd| fd.as_raw_fd() == raw));
+        assert_eq!(socket.as_raw_fd(), raw);
     }
 
     #[test]
@@ -337,6 +351,7 @@ mod nonblock {
     use super::super::*;
     use crate::netlink::socket::{NlSocketType, SOCK_NONBLOCK};
     use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
 
     unsafe extern "C" {
         fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
@@ -353,11 +368,11 @@ mod nonblock {
     #[test]
     fn sock_nonblock_opens_a_nonblocking_socket() {
         let blocking = NlSocket::open(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
-        assert!(!is_nonblocking(blocking.fd));
+        assert!(!is_nonblocking(blocking.as_raw_fd()));
 
         let socket = NlSocket::open_with_flags(NlSocketType::NETLINK_ROUTE, SOCK_NONBLOCK)
             .expect("open netlink socket");
-        assert!(is_nonblocking(socket.fd));
+        assert!(is_nonblocking(socket.as_raw_fd()));
     }
 
     #[cfg(feature = "tokio-socket")]
@@ -374,9 +389,12 @@ mod nonblock {
         let socket = NetlinkSocket::vectored_from_socket(
             NlSocket::open_with_flags(NlSocketType::NETLINK_ROUTE, 0).expect("open netlink socket"),
         );
-        assert!(!is_nonblocking(socket.socket.fd));
+        assert!(!is_nonblocking(socket.as_raw_fd()));
 
+        let raw = socket.as_raw_fd();
         let socket = AsyncNetlinkSocket::new(socket).expect("register netlink socket");
-        assert!(is_nonblocking(socket.socket.get_ref().socket.fd));
+        assert!(is_nonblocking(socket.as_raw_fd()));
+        assert_eq!(socket.as_raw_fd(), raw);
+        assert_eq!(std::os::fd::AsFd::as_fd(&socket).as_raw_fd(), raw);
     }
 }

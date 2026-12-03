@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 use std::ffi::c_int;
 use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
 unsafe extern "C" {
     /* sys/socket.h */
@@ -134,9 +135,13 @@ pub enum NlSocketType {
 }
 
 /// raw netlink socket
+///
+/// It owns its descriptor and closes it on drop. [`AsFd`], [`AsRawFd`],
+/// [`IntoRawFd`] and `From<NlSocket> for OwnedFd` give access to it, and
+/// [`NlSocket::try_from`] wraps a netlink socket opened elsewhere.
 #[derive(Debug)]
 pub struct NlSocket {
-    pub fd: i32,
+    fd: OwnedFd,
     pub socket_address: sockaddr_nl,
 }
 
@@ -172,6 +177,32 @@ impl core::fmt::Display for NlSocketError {
 
 impl core::error::Error for NlSocketError {}
 
+/// a descriptor [`NlSocket::try_from`] refused, given back with the reason
+#[derive(Debug)]
+pub struct NlSocketFromFdError {
+    /// the descriptor, still open
+    pub fd: OwnedFd,
+    /// why it is not a netlink socket: [`NlSocketError::Getsockname`] (`ENOTSOCK` for a
+    /// file or a pipe), [`NlSocketError::GetsocknameAddrFamily`] or
+    /// [`NlSocketError::GetsocknameAddrLen`]
+    pub error: NlSocketError,
+}
+
+impl core::fmt::Display for NlSocketFromFdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "descriptor refused as a netlink socket: {}", self.error)
+    }
+}
+
+impl core::error::Error for NlSocketFromFdError {}
+
+impl From<NlSocketFromFdError> for NlSocketError {
+    /// keep the reason only, closing the refused descriptor
+    fn from(error: NlSocketFromFdError) -> Self {
+        error.error
+    }
+}
+
 impl NlSocket {
     /// open a netlink socket with [`SOCK_CLOEXEC`] set
     ///
@@ -185,11 +216,11 @@ impl NlSocket {
     }
 
     pub fn open_with_flags(bus: NlSocketType, flags: i32) -> Result<Self, NlSocketError> {
-        let fd = unsafe {
-            match socket(AF_NETLINK, SOCK_RAW | flags, bus as i32) {
-                -1 => Err(NlSocketError::Socket(std::io::Error::last_os_error())),
-                fd => Ok(fd),
-            }?
+        let fd = match unsafe { socket(AF_NETLINK, SOCK_RAW | flags, bus as i32) } {
+            -1 => return Err(NlSocketError::Socket(std::io::Error::last_os_error())),
+            // SAFETY: socket(2) succeeded, so fd is an open descriptor nothing else owns;
+            // owning it at once closes it on every later error path
+            fd => unsafe { OwnedFd::from_raw_fd(fd) },
         };
 
         let mut socket = NlSocket {
@@ -211,12 +242,12 @@ impl NlSocket {
         let socket_address_ptr = std::ptr::from_mut(&mut self.socket_address);
         let mut socket_address_len = SOCKADDR_NL_LEN;
         unsafe {
-            match bind(self.fd, socket_address_ptr, SOCKADDR_NL_LEN) {
+            match bind(self.fd.as_raw_fd(), socket_address_ptr, SOCKADDR_NL_LEN) {
                 0 => Ok(()),
                 _ => Err(NlSocketError::Bind(std::io::Error::last_os_error())),
             }?;
             match getsockname(
-                self.fd,
+                self.fd.as_raw_fd(),
                 socket_address_ptr,
                 std::ptr::from_mut(&mut socket_address_len),
             ) {
@@ -266,7 +297,7 @@ impl NlSocket {
 
         unsafe {
             if setsockopt(
-                self.fd,
+                self.fd.as_raw_fd(),
                 SOL_NETLINK,
                 NETLINK_GET_STRICT_CHK,
                 core::ptr::from_ref(&value).cast(),
@@ -290,7 +321,7 @@ impl NlSocket {
 
         unsafe {
             if setsockopt(
-                self.fd,
+                self.fd.as_raw_fd(),
                 SOL_NETLINK,
                 NETLINK_EXT_ACK,
                 core::ptr::from_ref(&value).cast(),
@@ -310,7 +341,12 @@ impl NlSocket {
     pub fn send(&mut self, buffer: &[u8]) -> Result<usize, std::io::Error> {
         const SEND_ERR: usize = -1isize as usize;
         unsafe {
-            match send(self.fd, std::ptr::from_ref(buffer).cast(), buffer.len(), 0) {
+            match send(
+                self.fd.as_raw_fd(),
+                std::ptr::from_ref(buffer).cast(),
+                buffer.len(),
+                0,
+            ) {
                 SEND_ERR => Err(std::io::Error::last_os_error()),
                 len => Ok(len),
             }
@@ -355,7 +391,7 @@ impl NlSocket {
 
         unsafe {
             match recvfrom(
-                self.fd,
+                self.fd.as_raw_fd(),
                 std::ptr::from_mut(buffer).cast(),
                 buffer.len(),
                 0,
@@ -368,14 +404,99 @@ impl NlSocket {
         }
     }
 
-    /// explicitly close the socket (automaticly done by when drop)
-    pub fn close(mut self) {
-        if self.fd >= 0 {
-            unsafe {
-                close(self.fd);
-            }
-            self.fd = -1;
+    /// close the socket and report the error of `close(2)`, which drop ignores
+    ///
+    /// the descriptor is released whatever the result: Linux frees it even when
+    /// `close` fails, so it is not retried.
+    pub fn close(self) -> Result<(), std::io::Error> {
+        match unsafe { close(self.fd.into_raw_fd()) } {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
         }
+    }
+}
+
+impl TryFrom<OwnedFd> for NlSocket {
+    type Error = NlSocketFromFdError;
+
+    /// wrap a netlink socket opened elsewhere, for instance inherited, received over a
+    /// unix socket or opened in another network namespace
+    ///
+    /// `getsockname` checks that `fd` is an `AF_NETLINK` socket and gives its address:
+    /// `socket_address` holds the port id it reports, the bound one, or 0 for a socket
+    /// never bound (after a failed bind, the port id it tried). Use
+    /// [`NlSocket::bind_autopid`] to let the kernel pick one. Any other descriptor is
+    /// given back in the error.
+    ///
+    /// ```
+    /// use nlrs::netlink::socket::{NlSocket, NlSocketType};
+    /// use std::os::fd::OwnedFd;
+    ///
+    /// let mut socket = NlSocket::open(NlSocketType::NETLINK_ROUTE)?;
+    /// socket.bind_autopid()?;
+    /// let port_id = socket.socket_address.pid;
+    ///
+    /// let fd = OwnedFd::from(socket);
+    /// let socket = NlSocket::try_from(fd)?;
+    /// assert_eq!(socket.socket_address.pid, port_id);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    fn try_from(fd: OwnedFd) -> Result<Self, Self::Error> {
+        let mut socket_address = sockaddr_nl {
+            family: 0,
+            pad: 0,
+            pid: 0,
+            groups: 0,
+        };
+        let mut socket_address_len = SOCKADDR_NL_LEN;
+        let name = unsafe {
+            getsockname(
+                fd.as_raw_fd(),
+                std::ptr::from_mut(&mut socket_address),
+                std::ptr::from_mut(&mut socket_address_len),
+            )
+        };
+
+        // the family comes first in every socket address, so it is checked before the
+        // length: a longer address, such as an inet one, is cut to sockaddr_nl
+        let error = if name != 0 {
+            NlSocketError::Getsockname(std::io::Error::last_os_error())
+        } else if socket_address.family != AF_NETLINK as u16 {
+            NlSocketError::GetsocknameAddrFamily(socket_address.family)
+        } else if socket_address_len != SOCKADDR_NL_LEN {
+            NlSocketError::GetsocknameAddrLen(socket_address_len as usize)
+        } else {
+            return Ok(NlSocket { fd, socket_address });
+        };
+        Err(NlSocketFromFdError { fd, error })
+    }
+}
+
+impl From<NlSocket> for OwnedFd {
+    #[inline]
+    fn from(socket: NlSocket) -> Self {
+        socket.fd
+    }
+}
+
+impl AsFd for NlSocket {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+impl AsRawFd for NlSocket {
+    #[inline]
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+impl IntoRawFd for NlSocket {
+    #[inline]
+    fn into_raw_fd(self) -> RawFd {
+        self.fd.into_raw_fd()
     }
 }
 
@@ -405,17 +526,6 @@ impl Read for NlSocket {
     }
 }
 
-impl Drop for NlSocket {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            unsafe {
-                close(self.fd);
-            }
-            self.fd = -1;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,21 +543,27 @@ mod tests {
 
     /// Forks, closes stdin in the child so that the next socket gets
     /// descriptor 0, opens a netlink socket there, releases it with `release`
-    /// and returns the child's exit code: 0 when descriptor 0 was closed.
+    /// and returns the child's exit code: 0 when `release` succeeded and
+    /// descriptor 0 was closed.
     ///
     /// The child only makes system calls, and closing its stdin leaves the
     /// test harness and the other test threads untouched.
-    fn release_descriptor_zero_in_child(release: fn(NlSocket)) -> c_int {
+    fn release_descriptor_zero_in_child(release: fn(NlSocket) -> bool) -> c_int {
         match unsafe { fork() } {
             -1 => panic!("fork: {}", std::io::Error::last_os_error()),
             0 => unsafe {
                 close(0);
                 let code = match NlSocket::open(NlSocketType::NETLINK_ROUTE) {
                     Err(_) => 10,
-                    Ok(socket) if socket.fd != 0 => 11,
+                    Ok(socket) if socket.as_raw_fd() != 0 => 11,
                     Ok(socket) => {
-                        release(socket);
-                        if fcntl(0, F_GETFD) >= 0 { 12 } else { 0 }
+                        if !release(socket) {
+                            13
+                        } else if fcntl(0, F_GETFD) >= 0 {
+                            12
+                        } else {
+                            0
+                        }
                     }
                 };
                 _exit(code)
@@ -463,18 +579,149 @@ mod tests {
 
     #[test]
     fn drop_closes_descriptor_zero() {
-        assert_eq!(release_descriptor_zero_in_child(drop), 0);
+        assert_eq!(
+            release_descriptor_zero_in_child(|socket| {
+                drop(socket);
+                true
+            }),
+            0
+        );
     }
 
     #[test]
     fn close_closes_descriptor_zero() {
-        assert_eq!(release_descriptor_zero_in_child(NlSocket::close), 0);
+        assert_eq!(
+            release_descriptor_zero_in_child(|socket| socket.close().is_ok()),
+            0
+        );
+    }
+
+    #[test]
+    fn drop_closes_a_socket_taken_from_an_owned_fd() {
+        // the temporary result, holding the socket, is dropped at the end of the statement
+        assert_eq!(
+            release_descriptor_zero_in_child(
+                |socket| NlSocket::try_from(OwnedFd::from(socket)).is_ok()
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn try_from_reads_the_bound_port_id() {
+        let mut socket = NlSocket::open(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
+        socket.bind_autopid().expect("bind netlink socket");
+        let (raw, port_id) = (socket.as_raw_fd(), socket.socket_address.pid);
+
+        let socket = NlSocket::try_from(OwnedFd::from(socket)).expect("take a netlink socket");
+        assert_eq!(socket.as_raw_fd(), raw);
+        assert_eq!(socket.socket_address.family, AF_NETLINK as u16);
+        assert_eq!(socket.socket_address.pid, port_id);
+    }
+
+    #[test]
+    fn try_from_an_unbound_socket_lets_bind_pick_the_port_id() {
+        let socket = NlSocket::open(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
+        let mut socket = NlSocket::try_from(OwnedFd::from(socket)).expect("take a netlink socket");
+        assert_eq!(socket.socket_address.pid, 0);
+
+        socket.bind().expect("bind netlink socket");
+        assert_ne!(socket.socket_address.pid, 0);
+    }
+
+    #[test]
+    fn into_raw_fd_keeps_the_descriptor_open() {
+        let mut socket = NlSocket::open(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
+        socket.bind_autopid().expect("bind netlink socket");
+        let (raw, port_id) = (socket.as_raw_fd(), socket.socket_address.pid);
+
+        let fd = socket.into_raw_fd();
+        assert_eq!(fd, raw);
+        // SAFETY: into_raw_fd released the open descriptor to us
+        let socket =
+            NlSocket::try_from(unsafe { OwnedFd::from_raw_fd(fd) }).expect("take a netlink socket");
+        assert_eq!(socket.as_raw_fd(), raw);
+        assert_eq!(socket.socket_address.pid, port_id);
+    }
+
+    /// ENOTSOCK on x86 and arm
+    const ENOTSOCK: i32 = 88;
+
+    /// `fd` refused by `try_from`, which must give it back
+    fn refused(fd: OwnedFd) -> NlSocketFromFdError {
+        let raw = fd.as_raw_fd();
+        let error = NlSocket::try_from(fd).expect_err("not a netlink socket");
+        assert_eq!(error.fd.as_raw_fd(), raw, "the descriptor is given back");
+        error
+    }
+
+    #[test]
+    fn try_from_refuses_an_udp_socket() {
+        const AF_INET: u16 = 2;
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp socket");
+        let address = udp.local_addr().expect("udp socket address");
+
+        let error = refused(udp.into());
+        assert!(
+            matches!(error.error, NlSocketError::GetsocknameAddrFamily(AF_INET)),
+            "{error:?}"
+        );
+        let udp = std::net::UdpSocket::from(error.fd);
+        assert_eq!(udp.local_addr().expect("udp socket address"), address);
+    }
+
+    #[test]
+    fn try_from_refuses_a_pipe() {
+        let (reader, mut writer) = std::io::pipe().expect("open pipe");
+
+        let error = refused(reader.into());
+        assert!(
+            matches!(&error.error, NlSocketError::Getsockname(error)
+                if error.raw_os_error() == Some(ENOTSOCK)),
+            "{error:?}"
+        );
+        writer.write_all(b"x").expect("write to pipe");
+        let mut byte = [0];
+        std::io::PipeReader::from(error.fd)
+            .read_exact(&mut byte)
+            .expect("read from pipe");
+        assert_eq!(&byte, b"x");
+    }
+
+    #[test]
+    fn refusal_converts_to_the_socket_error() {
+        fn take(fd: OwnedFd) -> Result<NlSocket, NlSocketError> {
+            Ok(NlSocket::try_from(fd)?)
+        }
+
+        let (reader, _writer) = std::io::pipe().expect("open pipe");
+        let error = take(reader.into()).expect_err("not a netlink socket");
+        assert!(
+            matches!(&error, NlSocketError::Getsockname(error)
+                if error.raw_os_error() == Some(ENOTSOCK)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn try_from_refuses_a_file() {
+        let path = std::env::current_exe().expect("test executable path");
+        let file = std::fs::File::open(path).expect("open test executable");
+
+        let error = refused(file.into());
+        assert!(
+            matches!(&error.error, NlSocketError::Getsockname(error)
+                if error.raw_os_error() == Some(ENOTSOCK)),
+            "{error:?}"
+        );
+        let metadata = std::fs::File::from(error.fd).metadata();
+        assert!(metadata.expect("file metadata").is_file());
     }
 
     const FD_CLOEXEC: c_int = 1;
 
     fn has_cloexec(socket: &NlSocket) -> bool {
-        let flags = unsafe { fcntl(socket.fd, F_GETFD) };
+        let flags = unsafe { fcntl(socket.as_raw_fd(), F_GETFD) };
         assert!(
             flags >= 0,
             "fcntl(F_GETFD): {}",
