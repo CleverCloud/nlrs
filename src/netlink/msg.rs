@@ -249,13 +249,14 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
                         Err(err) => return Some(Err(NlMsgHeaderParseError::Io(err))),
                     };
 
-                    if err != 0 {
-                        self.has_parsed_error = true;
-                        Some(Err(NlMsgHeaderParseError::Netlink(-err, ext_ack)))
-                    } else {
+                    let error = match errno_from_status(err) {
                         // ACK message
-                        None
-                    }
+                        Ok(None) => return None,
+                        Ok(Some(errno)) => NlMsgHeaderParseError::Netlink(errno, ext_ack),
+                        Err(err) => NlMsgHeaderParseError::Io(err),
+                    };
+                    self.has_parsed_error = true;
+                    Some(Err(error))
                 }
                 Ok(NlMsgHeaderType::NlmsgNoop) => {
                     let Some(remaining_bytes) =
@@ -278,6 +279,25 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
             };
         }
     }
+}
+
+/// split a status sent by the kernel into success (`None`), a positive errno, or `InvalidData`
+///
+/// this is the error code of an `NLMSG_ERROR` message and the status of an
+/// `NLMSG_DONE` message, which the kernel sets to `0` or a negative errno.
+/// `0` is a success (an acknowledgement, a complete dump) and gives `Ok(None)`,
+/// so the caller decides what success means for its message. A negative errno
+/// gives `Ok(Some(errno))` with `errno > 0`. The kernel never sends a positive
+/// status, nor `i32::MIN` whose negation overflows: both are `InvalidData`.
+fn errno_from_status(status: i32) -> Result<Option<i32>, std::io::Error> {
+    if status == 0 {
+        return Ok(None);
+    }
+    status
+        .checked_neg()
+        .filter(|errno| *errno > 0)
+        .map(Some)
+        .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
 }
 
 /// read the payload of an `NLMSG_ERROR` message: the error code and the extended acknowledgement
@@ -599,6 +619,51 @@ mod tests {
             Some(Err(NlMsgHeaderParseError::Io(ref error)))
                 if error.kind() == std::io::ErrorKind::UnexpectedEof
         ));
+    }
+
+    /// the replies to an `NLMSG_ERROR` carrying `error`, followed by a data message
+    fn parse_error_then_data(error: i32) -> Vec<Result<Vec<u8>, NlMsgHeaderParseError>> {
+        let mut bytes = error_message(error);
+        bytes.extend(message(NLMSG_MIN_TYPE, &[1, 2, 3, 4]));
+        parse(&bytes)
+    }
+
+    fn assert_invalid_data(replies: &[Result<Vec<u8>, NlMsgHeaderParseError>]) {
+        assert_eq!(replies.len(), 1, "iteration must stop after the error");
+        assert!(
+            matches!(
+                &replies[0],
+                Err(NlMsgHeaderParseError::Io(error))
+                    if error.kind() == std::io::ErrorKind::InvalidData
+            ),
+            "expected an InvalidData I/O error, got {:?}",
+            replies[0]
+        );
+    }
+
+    #[test]
+    fn error_code_whose_negation_overflows_is_invalid_data() {
+        assert_invalid_data(&parse_error_then_data(i32::MIN));
+
+        // the most negative code that can be negated is still an errno
+        let replies = parse_error_then_data(i32::MIN + 1);
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(
+            replies[0],
+            Err(NlMsgHeaderParseError::Netlink(i32::MAX, _))
+        ));
+    }
+
+    #[test]
+    fn positive_error_code_is_invalid_data() {
+        for code in [1, EINVAL, i32::MAX] {
+            assert_invalid_data(&parse_error_then_data(code));
+            assert!(matches!(
+                validate_ack(&mut error_message(code).as_slice()),
+                Err(NlMsgHeaderParseError::Io(ref error))
+                    if error.kind() == std::io::ErrorKind::InvalidData
+            ));
+        }
     }
 
     #[test]

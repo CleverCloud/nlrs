@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### ⛑️ Fixed
+
+- `NlMsgIter`, and so `validate_ack` and every reply parser, no longer negates the `NLMSG_ERROR` error code unchecked: a code that is neither 0 nor a negative errno (`i32::MIN`, which panicked in debug builds and wrapped in release builds, or a positive value, which came back as a negative errno) is now `NlMsgHeaderParseError::Io` (`InvalidData`) and ends the iteration.
+
 ## 0.3.0 - 2026-11-30
 
 ### ✨ Added
