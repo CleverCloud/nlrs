@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.4.0 - 2026-12-03
+
 ### ✨ Added
 
 - Link dumps and `GetLinkMsgBuilder` read the link type and flags of the `ifinfomsg` header: `LinkDetails` and `RawLinkDetails` gain `link_type` (`ifi_type`, see `link_types`) and `flags` (`ifi_flags`, see `devices_flags`). A caller can now keep the links that are administratively up (`IFF_UP`), or skip loopback (`IFF_LOOPBACK`, `ARPHRD_LOOPBACK`) and non-Ethernet links.

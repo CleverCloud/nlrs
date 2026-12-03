@@ -47,7 +47,7 @@ Add nlrs to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-nlrs = "0.3.0"
+nlrs = "0.4.0"
 ```
 
 ### Basic Usage
