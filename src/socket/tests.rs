@@ -10,15 +10,15 @@ use std::collections::VecDeque;
 
 const EPERM: i32 = 1;
 
-/// a file descriptor handing out one crafted datagram per read
-struct Datagrams(VecDeque<Vec<u8>>);
+/// a file descriptor handing out one crafted datagram, or error, per read
+struct Datagrams(VecDeque<std::io::Result<Vec<u8>>>);
 
 impl Read for Datagrams {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let datagram = self
             .0
             .pop_front()
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))??;
         buf[..datagram.len()].copy_from_slice(&datagram);
         Ok(datagram.len())
     }
@@ -61,7 +61,7 @@ fn socket(
     NetlinkSocket {
         snd_buffer: std::io::Cursor::new(message(0x10, NLM_F_REQUEST, request_seq, &[])),
         rcv_buffer: std::io::Cursor::new(Vec::new()),
-        socket: Datagrams(datagrams.into()),
+        socket: Datagrams(datagrams.into_iter().map(Ok).collect()),
         sequence_number,
     }
 }
@@ -134,6 +134,36 @@ fn receive_expects_the_sequence_number_of_the_sent_request() {
 
     assert_eq!(socket.receive().unwrap(), reply.len());
     assert_eq!(first_seq(&socket), 7);
+}
+
+/// a signal interrupting the wait for the next datagram of a dump does not cut the dump short
+#[test]
+fn receive_retries_an_interrupted_read() {
+    let first = [
+        message(0x10, NLM_F_MULTI, 2, &[0; 4]),
+        message(0x10, NLM_F_MULTI, 2, &[0; 4]),
+    ]
+    .concat();
+    let second = message(0x10, NLM_F_MULTI, 2, &[0; 4]);
+    let done = message(NLMSG_DONE, NLM_F_MULTI, 2, &[0; 4]);
+    let interrupted = || Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+    let mut socket = socket(2, 2, vec![]);
+    socket.socket = Datagrams(VecDeque::from([
+        interrupted(),
+        Ok(first.clone()),
+        interrupted(),
+        interrupted(),
+        Ok(second.clone()),
+        Ok(done.clone()),
+    ]));
+
+    let reply = [first, second, done].concat();
+    assert_eq!(socket.receive().unwrap(), reply.len());
+    assert_eq!(
+        &socket.rcv_buffer.get_ref()[..reply.len()],
+        reply.as_slice()
+    );
+    assert!(socket.socket.0.is_empty());
 }
 
 #[cfg(target_os = "linux")]

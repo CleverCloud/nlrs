@@ -130,6 +130,16 @@ where
     ///
     /// it only reads the replies to the request currently in the sender buffer:
     /// it is not meant for listening to multicast notifications
+    ///
+    /// a read failing with [`std::io::ErrorKind::Interrupted`], which a signal handler
+    /// installed without `SA_RESTART`, or any signal when `SO_RCVTIMEO` is set, can cause
+    /// while it waits for a datagram, is retried, as [`Read::read_exact`] does: the error is
+    /// never returned, since calling `receive` again would only read the rest of a dump.
+    ///
+    /// a signal therefore does not make it return early on a blocking socket. to bound the
+    /// wait, set `SO_RCVTIMEO` on the socket: its expiry still fails with
+    /// [`std::io::ErrorKind::WouldBlock`]. the timeout applies to each wait for a datagram,
+    /// and starts again after an interrupted one.
     pub fn receive(&mut self) -> Result<usize, std::io::Error> {
         // clearing receiving buffer
         self.rcv_buffer.seek(SeekFrom::Start(0))?;
@@ -140,7 +150,13 @@ where
         let mut datagram = vec![0; crate::netlink::socket::NL_SOCKET_DUMP_SIZE];
         loop {
             // receiving response
-            let read_bytes = self.socket.read(&mut datagram)?;
+            let read_bytes = match self.socket.read(&mut datagram) {
+                Ok(read_bytes) => read_bytes,
+                // a signal interrupted the wait before any datagram was consumed: reading again
+                // keeps the part of the reply already received
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             if read_bytes == 0 {
                 return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
             }
