@@ -322,6 +322,10 @@ impl NlSocket {
     /// datagrams from any other netlink port, such as another process, are dropped
     /// and reading goes on: use [`NlSocket::recv_from`] to receive them.
     ///
+    /// a signal handler installed without `SA_RESTART`, or any signal when `SO_RCVTIMEO` is
+    /// set, can make it fail with [`std::io::ErrorKind::Interrupted`] while it waits, as
+    /// [`Read::read`] may: no datagram was consumed, so it can be called again.
+    ///
     /// be carefull, you must provide a big enough buffer, otherwise, you will lost part of a message
     pub fn recv(&self, buffer: &mut [u8]) -> Result<usize, std::io::Error> {
         loop {
@@ -334,6 +338,9 @@ impl NlSocket {
     }
 
     /// recieve bytes from a netlink socket, and the address of their sender
+    ///
+    /// like [`NlSocket::recv`], a signal can make it fail with
+    /// [`std::io::ErrorKind::Interrupted`] while it waits, without consuming a datagram.
     ///
     /// be carefull, you must provide a big enough buffer, otherwise, you will lost part of a message
     pub fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, sockaddr_nl), std::io::Error> {
