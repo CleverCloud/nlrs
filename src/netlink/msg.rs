@@ -128,6 +128,10 @@ pub struct NlExtAck {
 pub enum NlMsgHeaderParseError {
     Io(std::io::Error),
     /// error returned by the kernel: positive errno and extended acknowledgement
+    ///
+    /// it comes from an `NLMSG_ERROR` message, or from the status of the `NLMSG_DONE`
+    /// message ending a dump that failed: the messages already returned by that dump
+    /// are then incomplete.
     Netlink(i32, NlExtAck),
     DataLoss,
     /// the kernel set `NLM_F_DUMP_INTR` on a dump reply: the dumped objects
@@ -182,6 +186,10 @@ impl core::fmt::Display for NlMsgHeaderParseError {
 
 impl core::error::Error for NlMsgHeaderParseError {}
 
+/// iterator over the messages of a netlink reply, each payload read by `payload_parser`
+///
+/// the iteration ends at `NLMSG_DONE` or at an acknowledgement. A warning the kernel
+/// sends with a successful end of dump (`NLMSGERR_ATTR_MSG`) is not reported.
 pub struct NlMsgIter<'a, R: std::io::Read, O> {
     pub reader: &'a mut R,
     pub payload_parser: fn(&mut R, usize) -> O,
@@ -229,7 +237,18 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
                     };
                     Some(Ok((self.payload_parser)(self.reader, payload_len)))
                 }
-                Ok(NlMsgHeaderType::NlmsgDone) => None,
+                Ok(NlMsgHeaderType::NlmsgDone) => {
+                    // the payload is consumed whole before looking at the status, so
+                    // the reader is at the next message whatever the outcome. On a
+                    // complete dump, a warning sent with it (NLMSGERR_ATTR_MSG on
+                    // success) has nowhere to go and is dropped
+                    let item = match read_done_payload(self.reader, &header) {
+                        Ok((status, ext_ack)) => status_item(status, ext_ack),
+                        Err(err) => Some(Err(NlMsgHeaderParseError::Io(err))),
+                    };
+                    self.has_parsed_error = item.is_some();
+                    item
+                }
                 Ok(NlMsgHeaderType::NlmsgOverrun) => Some(Err(NlMsgHeaderParseError::DataLoss)),
                 Ok(NlMsgHeaderType::NlmsgError) => {
                     // payload is a 4 bytes error code followed by the echoed request
@@ -244,19 +263,13 @@ impl<'a, R: std::io::Read, O> Iterator for NlMsgIter<'a, R, O> {
                         ))));
                     }
 
-                    let (err, ext_ack) = match read_error_payload(self.reader, &header) {
-                        Ok(error) => error,
+                    // a code of 0 is an ACK message
+                    let item = match read_error_payload(self.reader, &header) {
+                        Ok((code, ext_ack)) => status_item(code, ext_ack),
                         Err(err) => return Some(Err(NlMsgHeaderParseError::Io(err))),
                     };
-
-                    let error = match errno_from_status(err) {
-                        // ACK message
-                        Ok(None) => return None,
-                        Ok(Some(errno)) => NlMsgHeaderParseError::Netlink(errno, ext_ack),
-                        Err(err) => NlMsgHeaderParseError::Io(err),
-                    };
-                    self.has_parsed_error = true;
-                    Some(Err(error))
+                    self.has_parsed_error = item.is_some();
+                    item
                 }
                 Ok(NlMsgHeaderType::NlmsgNoop) => {
                     let Some(remaining_bytes) =
@@ -300,6 +313,18 @@ fn errno_from_status(status: i32) -> Result<Option<i32>, std::io::Error> {
         .ok_or_else(|| std::io::ErrorKind::InvalidData.into())
 }
 
+/// the iterator item for the status of an `NLMSG_ERROR` or `NLMSG_DONE` message
+///
+/// `None` on success, which ends the iteration, otherwise the error the status stands for
+fn status_item<O>(status: i32, ext_ack: NlExtAck) -> Option<Result<O, NlMsgHeaderParseError>> {
+    let error = match errno_from_status(status) {
+        Ok(None) => return None,
+        Ok(Some(errno)) => NlMsgHeaderParseError::Netlink(errno, ext_ack),
+        Err(err) => NlMsgHeaderParseError::Io(err),
+    };
+    Some(Err(error))
+}
+
 /// read the payload of an `NLMSG_ERROR` message: the error code and the extended acknowledgement
 fn read_error_payload(
     reader: &mut impl std::io::Read,
@@ -325,17 +350,58 @@ fn read_error_payload(
     ))
 }
 
+/// read the payload of an `NLMSG_DONE` message: the dump status and the extended acknowledgement
+///
+/// the kernel (`netlink_dump_done()`) sends the return value of the dump callback as an
+/// `int`, `0` or a negative errno, followed by the attributes if `NLM_F_ACK_TLVS` is set.
+/// Unlike `NLMSG_ERROR`, there is no echoed request before them.
+///
+/// a message without a status reads as a status of `0`, so it ends the iteration:
+/// - one without `NLM_F_MULTI`, which the netlink core always sets on the end of a dump.
+///   Other senders put their own payload in such a message: nfnetlink_log ends its
+///   batches with a `struct nfgenmsg`, the connector sends a `struct cn_msg`.
+/// - an empty one: the audit subsystem and genetlink families (devlink, team, smc)
+///   end their dumps with an empty `NLMSG_DONE`.
+///
+/// otherwise a payload of 1 to 3 bytes cannot hold the status and is `InvalidData`.
+fn read_done_payload(
+    reader: &mut impl std::io::Read,
+    header: &NlMsgHeader,
+) -> Result<(i32, NlExtAck), std::io::Error> {
+    let payload_len = (header.len as usize)
+        .checked_sub(NlMsgHeader::SIZE)
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    let mut payload = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(reader, payload_len as u64),
+        &mut payload,
+    )?;
+    if payload.len() < payload_len {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    if header.flags & flags::NLM_F_MULTI == 0 || payload.is_empty() {
+        return Ok((0, NlExtAck::default()));
+    }
+
+    let (status, attrs) = payload
+        .split_first_chunk()
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    let ext_ack = if header.flags & flags::NLM_F_ACK_TLVS != 0 {
+        parse_ext_ack_attrs(attrs)
+    } else {
+        NlExtAck::default()
+    };
+
+    Ok((i32::from_ne_bytes(*status), ext_ack))
+}
+
 /// parse the extended acknowledgement attributes following `struct nlmsgerr`
 ///
 /// `payload` is the whole `NLMSG_ERROR` payload: the error code, the request header,
 /// the request payload unless `NLM_F_CAPPED` is set, then the attributes if `NLM_F_ACK_TLVS` is set
 fn parse_ext_ack(msg_flags: u16, payload: &[u8]) -> NlExtAck {
-    const NLMSGERR_ATTR_MSG: u16 = 1;
-    const NLMSGERR_ATTR_OFFS: u16 = 2;
-
-    let mut ext_ack = NlExtAck::default();
     if msg_flags & flags::NLM_F_ACK_TLVS == 0 {
-        return ext_ack;
+        return NlExtAck::default();
     }
 
     let request_len = if msg_flags & flags::NLM_F_CAPPED != 0 {
@@ -347,15 +413,24 @@ fn parse_ext_ack(msg_flags: u16, payload: &[u8]) -> NlExtAck {
             .and_then(|len| len.try_into().ok())
             .map(|len| u32::from_ne_bytes(len) as usize)
     };
-    let mut attrs = match request_len
+    request_len
         .and_then(|len| len.checked_add(4 + super::attr::NL_ATTR_ALIGN_TO - 1))
         .map(|end| end & !(super::attr::NL_ATTR_ALIGN_TO - 1))
         .and_then(|start| payload.get(start..))
-    {
-        Some(attrs) => attrs,
-        None => return ext_ack,
-    };
+        .map(parse_ext_ack_attrs)
+        .unwrap_or_default()
+}
 
+/// parse the `NLMSGERR_ATTR_*` attributes of an extended acknowledgement
+///
+/// parsing stops at the first malformed attribute and keeps what came before. `attrs`
+/// may be empty: the kernel sets `NLM_F_ACK_TLVS` without the attributes when they do
+/// not fit in the message.
+fn parse_ext_ack_attrs(mut attrs: &[u8]) -> NlExtAck {
+    const NLMSGERR_ATTR_MSG: u16 = 1;
+    const NLMSGERR_ATTR_OFFS: u16 = 2;
+
+    let mut ext_ack = NlExtAck::default();
     while let Some(attr) = attrs.get(..super::attr::NlAttribute::SIZE) {
         let len = u16::from_ne_bytes([attr[0], attr[1]]) as usize;
         let r#type = u16::from_ne_bytes([attr[2], attr[3]]);
@@ -516,8 +591,7 @@ mod tests {
     }
 
     fn parse(bytes: &[u8]) -> Vec<Result<Vec<u8>, NlMsgHeaderParseError>> {
-        let mut reader = bytes;
-        NlMsgIter::new(&mut reader, read_payload).collect()
+        parse_with_rest(bytes).0
     }
 
     #[test]
@@ -897,5 +971,180 @@ mod tests {
             &attr(NLMSGERR_ATTR_MSG, b"unreachable\0"),
         );
         assert_eq!(ext_ack_of(&bytes), (EINVAL, NlExtAck::default()));
+    }
+
+    /// an `NLMSG_DONE` message ending a dump: `status`, then the raw attribute bytes
+    fn done_message(flags: u16, status: i32, attrs: &[u8]) -> Vec<u8> {
+        let mut payload = status.to_ne_bytes().to_vec();
+        payload.extend_from_slice(attrs);
+        flagged_message(types::NLMSG_DONE, flags::NLM_F_MULTI | flags, &payload)
+    }
+
+    /// a dump message, then `done`, then a message that must stay unread
+    fn dump_ending_with(done: &[u8]) -> Vec<u8> {
+        [
+            flagged_message(RTM_NEWLINK, flags::NLM_F_MULTI, &[1; 4]),
+            done.to_vec(),
+            NEXT_MESSAGE.to_vec(),
+        ]
+        .concat()
+    }
+
+    const NEXT_MESSAGE: &[u8] = b"next";
+
+    /// the replies to `bytes` and what is left in the reader after the iteration
+    fn parse_with_rest(bytes: &[u8]) -> (Vec<Result<Vec<u8>, NlMsgHeaderParseError>>, Vec<u8>) {
+        let mut reader = bytes;
+        let replies = NlMsgIter::new(&mut reader, read_payload).collect();
+        (replies, reader.to_vec())
+    }
+
+    #[test]
+    fn done_with_status_zero_ends_the_dump() {
+        let (replies, rest) = parse_with_rest(&dump_ending_with(&done_message(0, 0, &[])));
+
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(&replies[0], Ok(payload) if payload == &[1; 4]));
+        assert_eq!(rest, NEXT_MESSAGE, "the NLMSG_DONE payload is consumed");
+    }
+
+    #[test]
+    fn done_with_an_error_status_reports_it_with_the_extended_ack() {
+        let mut attrs = attr(NLMSGERR_ATTR_MSG, b"Invalid header for link dump\0");
+        attrs.extend(attr(NLMSGERR_ATTR_OFFS, &16u32.to_ne_bytes()));
+        let done = done_message(flags::NLM_F_ACK_TLVS, -EINVAL, &attrs);
+
+        let (replies, rest) = parse_with_rest(&dump_ending_with(&done));
+        assert_eq!(replies.len(), 2, "iteration must stop after the error");
+        assert!(matches!(&replies[0], Ok(payload) if payload == &[1; 4]));
+        match &replies[1] {
+            Err(NlMsgHeaderParseError::Netlink(errno, ext_ack)) => {
+                assert_eq!(*errno, EINVAL);
+                assert_eq!(
+                    ext_ack,
+                    &NlExtAck {
+                        message: Some("Invalid header for link dump".to_string()),
+                        offset: Some(16),
+                    }
+                );
+            }
+            other => panic!("expected a netlink error, got {other:?}"),
+        }
+        assert_eq!(rest, NEXT_MESSAGE, "the NLMSG_DONE payload is consumed");
+    }
+
+    #[test]
+    fn done_with_ack_tlvs_but_no_attribute_has_an_empty_extended_ack() {
+        // the kernel sets the flag without the attributes when they do not fit
+        let done = done_message(flags::NLM_F_ACK_TLVS, -EINVAL, &[]);
+
+        let (replies, rest) = parse_with_rest(&done);
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(
+            &replies[0],
+            Err(NlMsgHeaderParseError::Netlink(EINVAL, ext_ack)) if ext_ack == &NlExtAck::default()
+        ));
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn done_without_ack_tlvs_ignores_the_attributes() {
+        let done = done_message(0, -EINVAL, &attr(NLMSGERR_ATTR_MSG, b"ignored\0"));
+
+        let (replies, rest) = parse_with_rest(&dump_ending_with(&done));
+        assert_eq!(replies.len(), 2);
+        assert!(matches!(
+            &replies[1],
+            Err(NlMsgHeaderParseError::Netlink(EINVAL, ext_ack)) if ext_ack == &NlExtAck::default()
+        ));
+        assert_eq!(rest, NEXT_MESSAGE, "the NLMSG_DONE payload is consumed");
+    }
+
+    #[test]
+    fn done_with_a_warning_on_success_ends_the_dump() {
+        let done = done_message(
+            flags::NLM_F_ACK_TLVS,
+            0,
+            &attr(NLMSGERR_ATTR_MSG, b"a warning\0"),
+        );
+
+        let (replies, rest) = parse_with_rest(&dump_ending_with(&done));
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(&replies[0], Ok(payload) if payload == &[1; 4]));
+        assert_eq!(rest, NEXT_MESSAGE, "the NLMSG_DONE payload is consumed");
+    }
+
+    #[test]
+    fn done_without_nlm_f_multi_ends_the_iteration_whatever_its_payload() {
+        // nfnetlink_log ends its batches with a struct nfgenmsg holding the group,
+        // which would read as a positive or a negative status
+        for payload in [[0, 0, 0, 5], [0, 0, 0x81, 0x81]] {
+            let done = flagged_message(types::NLMSG_DONE, 0, &payload);
+
+            let (replies, rest) = parse_with_rest(&dump_ending_with(&done));
+            assert_eq!(replies.len(), 1, "{payload:?}");
+            assert!(matches!(&replies[0], Ok(payload) if payload == &[1; 4]));
+            assert_eq!(rest, NEXT_MESSAGE, "the NLMSG_DONE payload is consumed");
+        }
+    }
+
+    #[test]
+    fn done_with_an_empty_payload_ends_the_dump() {
+        // the audit subsystem and genetlink families (devlink, team, smc) end their dumps
+        // this way
+        let done = flagged_message(types::NLMSG_DONE, flags::NLM_F_MULTI, &[]);
+
+        let (replies, rest) = parse_with_rest(&dump_ending_with(&done));
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(&replies[0], Ok(payload) if payload == &[1; 4]));
+        assert_eq!(rest, NEXT_MESSAGE);
+    }
+
+    #[test]
+    fn done_shorter_than_its_status_is_invalid_data() {
+        for len in 1..4 {
+            let done = flagged_message(types::NLMSG_DONE, flags::NLM_F_MULTI, &[0xff; 3][..len]);
+
+            let (replies, rest) = parse_with_rest(&[done, NEXT_MESSAGE.to_vec()].concat());
+            assert_invalid_data(&replies);
+            assert_eq!(rest, NEXT_MESSAGE, "the NLMSG_DONE payload is consumed");
+        }
+    }
+
+    #[test]
+    fn done_status_that_is_not_an_errno_is_invalid_data() {
+        let (replies, rest) = parse_with_rest(&done_message(0, i32::MIN, &[]));
+        assert_invalid_data(&replies);
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn done_cut_short_by_the_end_of_the_reader_is_eof() {
+        let done = message_with_len(
+            types::NLMSG_DONE,
+            flags::NLM_F_MULTI,
+            NlMsgHeader::SIZE as u32 + 8,
+            &0i32.to_ne_bytes(),
+        );
+
+        let replies = parse(&done);
+        assert_eq!(replies.len(), 1);
+        assert!(matches!(
+            &replies[0],
+            Err(NlMsgHeaderParseError::Io(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn done_shorter_than_header_is_invalid_data() {
+        let done = message_with_len(
+            types::NLMSG_DONE,
+            flags::NLM_F_MULTI,
+            NlMsgHeader::SIZE as u32 - 1,
+            &[],
+        );
+
+        assert_invalid_data(&parse(&[done, NEXT_MESSAGE.to_vec()].concat()));
     }
 }
