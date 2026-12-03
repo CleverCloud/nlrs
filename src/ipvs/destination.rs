@@ -100,6 +100,7 @@ pub enum DestinationAttribute {
     AddressFamily(u16),
     // TODO: Stats64(),
     // TODO: TunnelType(),
+    /// tunnel port (`IPVS_DEST_ATTR_TUN_PORT`), in host byte order like `Port`
     TunnelPort(u16),
     // TODO TunnelFlags(),
     /// an attribute this crate does not model: its type and its payload, without padding
@@ -289,7 +290,8 @@ pub fn read_get_dest_attr(
         dest_attributes::IPVS_DEST_ATTR_TUN_PORT => crate::netlink::attr::recover_read(
             reader,
             attribute.len as usize,
-            crate::netlink::attr::read_u16_attr,
+            // the kernel writes the tunnel port as __be16, like the port
+            crate::netlink::attr::read_be_u16_attr,
             crate::ResponseError::ProtocolParse(GetDestinationParseError::UnparsableTunnelPort),
         )
         .map(DestinationAttribute::TunnelPort),
@@ -490,6 +492,7 @@ pub struct NewDestinationMessageBuilder<'a, Buffer: std::io::Write> {
     pub uthreshold: u32,
     pub lthreshold: u32,
     pub tun_type: u8,
+    /// tunnel port (`IPVS_DEST_ATTR_TUN_PORT`), in host byte order like `port`
     pub tun_port: u16,
     pub tun_flags: u16,
 }
@@ -688,7 +691,8 @@ impl<'a, Buffer: std::io::Write> GenericMessageBuilder<'a>
             dest_attributes::IPVS_DEST_ATTR_TUN_TYPE,
             self.tun_type,
         )?;
-        written_bytes += crate::netlink::attr::write_u16_attr(
+        // the kernel reads the tunnel port as __be16, like the port
+        written_bytes += crate::netlink::attr::write_be_u16_attr(
             self.buffer,
             dest_attributes::IPVS_DEST_ATTR_TUN_PORT,
             self.tun_port,
@@ -903,6 +907,7 @@ pub struct SetDestinationMessageBuilder<'a, Buffer: std::io::Write> {
     pub uthreshold: u32,
     pub lthreshold: u32,
     pub tun_type: u8,
+    /// tunnel port (`IPVS_DEST_ATTR_TUN_PORT`), in host byte order like `port`
     pub tun_port: u16,
     pub tun_flags: u16,
 }
@@ -1101,7 +1106,8 @@ impl<'a, Buffer: std::io::Write> GenericMessageBuilder<'a>
             dest_attributes::IPVS_DEST_ATTR_TUN_TYPE,
             self.tun_type,
         )?;
-        written_bytes += crate::netlink::attr::write_u16_attr(
+        // the kernel reads the tunnel port as __be16, like the port
+        written_bytes += crate::netlink::attr::write_be_u16_attr(
             self.buffer,
             dest_attributes::IPVS_DEST_ATTR_TUN_PORT,
             self.tun_port,
@@ -1159,6 +1165,9 @@ mod tests {
             ]
         );
     }
+
+    /// 6081 as a big-endian `__be16`, whatever the host byte order
+    const TUN_PORT_6081_BE: [u8; 2] = [0x17, 0xc1];
 
     fn sample_service() -> super::super::IpvsService {
         super::super::IpvsService {
@@ -1233,7 +1242,7 @@ mod tests {
             .unwrap()
     }
 
-    /// check a built destination to 8080 with a GUE tunnel
+    /// check a built destination to 8080 with a GUE tunnel on port 6081
     fn assert_tunnel_destination(bytes: &[u8]) {
         let attributes = full_destination_attributes(bytes);
         assert_eq!(
@@ -1243,6 +1252,10 @@ mod tests {
         assert_eq!(
             attribute_payload(&attributes, dest_attributes::IPVS_DEST_ATTR_TUN_TYPE),
             [1]
+        );
+        assert_eq!(
+            attribute_payload(&attributes, dest_attributes::IPVS_DEST_ATTR_TUN_PORT),
+            TUN_PORT_6081_BE
         );
     }
 
@@ -1280,5 +1293,32 @@ mod tests {
         assert_eq!(written_bytes, bytes.len());
 
         assert_tunnel_destination(&bytes);
+    }
+
+    #[test]
+    fn destination_reads_tunnel_port_big_endian() {
+        let mut nested = Vec::new();
+        write_slice_attr(
+            &mut nested,
+            dest_attributes::IPVS_DEST_ATTR_TUN_PORT,
+            &TUN_PORT_6081_BE,
+        )
+        .unwrap();
+
+        let mut bytes = Vec::new();
+        crate::genetlink::msg::GeNlMsgHeader::new(0, 0)
+            .write(&mut bytes)
+            .unwrap();
+        NlAttribute {
+            len: (NlAttribute::SIZE + nested.len()) as u16,
+            r#type: super::super::cmd_attributes::IPVS_CMD_ATTR_DEST,
+        }
+        .write(&mut bytes)
+        .unwrap();
+        bytes.extend_from_slice(&nested);
+
+        let attributes = read_get_destination_msg(&mut bytes.as_slice(), bytes.len())
+            .expect("destination should parse");
+        assert_eq!(attributes, [DestinationAttribute::TunnelPort(6081)]);
     }
 }
