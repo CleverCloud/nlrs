@@ -212,10 +212,16 @@ impl TryFrom<RawAddressDetails> for AddressDetails {
             }
         }
 
+        // IFA_LOCAL is the local address, IFA_ADDRESS the peer of a point-to-point address. Either
+        // may be missing: ipv6 sends only IFA_ADDRESS when there is no peer, ipv4 sends no
+        // IFA_ADDRESS for a 0.0.0.0 peer
+        let ip_address = local_ip_address
+            .or(ip_address)
+            .ok_or(GetAddressParseError::NoAddress)?;
+
         Ok(AddressDetails {
             interface_index: value.interface_index,
-            ip_address: local_ip_address
-                .unwrap_or(ip_address.ok_or(GetAddressParseError::NoAddress)?),
+            ip_address,
             flags,
             scope: value.scope,
             attributes: value.attributes,
@@ -669,6 +675,86 @@ mod tests {
         bytes
     }
 
+    /// parse `messages` then `NLMSG_DONE` as the reply to a [`GetAllAddressMsgBuilder`] dump
+    fn parse_dump(
+        mut messages: Vec<u8>,
+    ) -> Result<Vec<AddressDetails>, crate::ResponseError<GetAddressParseError>> {
+        let mut header = NlMsgHeader::new_with_seq_and_pid(1, 0);
+        header.r#type = crate::netlink::msg::types::NLMSG_DONE;
+        header.flags = crate::netlink::msg::flags::NLM_F_MULTI;
+        header.set_playload_length(4);
+        header.write(&mut messages).unwrap();
+        messages.extend_from_slice(&0i32.to_ne_bytes());
+
+        <GetAllAddressMsgBuilder<'_, Vec<u8>> as MessageBuilder>::parse_response(&mut &messages[..])
+    }
+
+    /// an ipv4 /32 `RTM_NEWADDR` message carrying the given address attributes, in order
+    fn ipv4_address_message(attributes: &[(u16, std::net::IpAddr)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for (r#type, ip_address) in attributes {
+            crate::netlink::attr::write_ip_address_attr(&mut bytes, *r#type, ip_address).unwrap();
+        }
+        address_message(
+            IfAddrMsg::new_with_interface_and_family(2, super::super::IpFamily::AF_INET),
+            &bytes,
+        )
+    }
+
+    #[test]
+    fn dump_reads_an_address_with_local_but_no_peer() {
+        use address_attributes::{IFA_ADDRESS, IFA_LOCAL};
+
+        let loopback = std::net::IpAddr::from([127, 0, 0, 1]);
+        let local = std::net::IpAddr::from([10, 1, 1, 1]);
+
+        // `ip addr add 10.1.1.1 peer 0.0.0.0`: inet_fill_ifaddr sends no IFA_ADDRESS for a zero
+        // peer, so only IFA_LOCAL is left
+        let mut bytes = ipv4_address_message(&[(IFA_ADDRESS, loopback), (IFA_LOCAL, loopback)]);
+        bytes.extend(ipv4_address_message(&[(IFA_LOCAL, local)]));
+
+        let addresses = parse_dump(bytes).expect("dump should parse");
+
+        let ip_addresses: Vec<_> = addresses.iter().map(|a| a.ip_address).collect();
+        assert_eq!(ip_addresses, [loopback, local]);
+    }
+
+    #[test]
+    fn dump_prefers_local_over_peer() {
+        use address_attributes::{IFA_ADDRESS, IFA_LOCAL};
+
+        let local = std::net::IpAddr::from([10, 1, 1, 1]);
+        let peer = std::net::IpAddr::from([10, 1, 1, 2]);
+
+        // the attribute order differs between families (ipv4 sends IFA_ADDRESS first, ipv6
+        // IFA_LOCAL first), so the preference must not depend on it
+        let mut bytes = ipv4_address_message(&[(IFA_ADDRESS, peer), (IFA_LOCAL, local)]);
+        bytes.extend(ipv4_address_message(&[
+            (IFA_LOCAL, local),
+            (IFA_ADDRESS, peer),
+        ]));
+
+        let addresses = parse_dump(bytes).expect("dump should parse");
+
+        let ip_addresses: Vec<_> = addresses.iter().map(|a| a.ip_address).collect();
+        assert_eq!(ip_addresses, [local, local]);
+    }
+
+    #[test]
+    fn dump_refuses_an_address_without_local_nor_peer() {
+        let result = parse_dump(ipv4_address_message(&[]));
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::ResponseError::ProtocolParse(
+                    GetAddressParseError::NoAddress
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn dump_reads_flags_and_scope() {
         use crate::netlink::attr::{write_ip_address_attr, write_u32_attr};
@@ -719,18 +805,7 @@ mod tests {
             &attributes,
         ));
 
-        // NLMSG_DONE
-        let mut header = NlMsgHeader::new_with_seq_and_pid(1, 0);
-        header.r#type = crate::netlink::msg::types::NLMSG_DONE;
-        header.flags = crate::netlink::msg::flags::NLM_F_MULTI;
-        header.set_playload_length(4);
-        header.write(&mut bytes).unwrap();
-        bytes.extend_from_slice(&0i32.to_ne_bytes());
-
-        let addresses = <GetAllAddressMsgBuilder<'_, Vec<u8>> as MessageBuilder>::parse_response(
-            &mut &bytes[..],
-        )
-        .expect("dump should parse");
+        let addresses = parse_dump(bytes).expect("dump should parse");
 
         assert_eq!(addresses.len(), 2);
         assert_eq!(addresses[0].ip_address, v6);
