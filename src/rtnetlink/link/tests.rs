@@ -11,7 +11,10 @@ use super::{
 };
 use crate::{
     ResponseError,
-    netlink::{msg::NlMsgHeaderParseError, socket::NlSocketType},
+    netlink::{
+        msg::NlMsgHeaderParseError,
+        socket::{NlSocket, NlSocketType},
+    },
     rtnetlink::addr::{AddAddressMsgBuilder, AddressInput, GetAllAddressMsgBuilder, address_flags},
     socket::{NetlinkSocket, RequestBuilder},
 };
@@ -30,7 +33,11 @@ fn link_info(link: &LinkDetails) -> Option<&LinkInfo> {
 /// every network namespace has a loopback link, readable without privileges
 #[test]
 fn loopback_link_type_and_flags_from_the_kernel() {
-    let mut socket = NetlinkSocket::new_vectored(NlSocketType::NETLINK_ROUTE).unwrap();
+    // a port the kernel picks: the process id may already be taken by a socket another test
+    // bound with `bind_autopid`, since the kernel tries the process id first
+    let mut socket = NlSocket::open(NlSocketType::NETLINK_ROUTE).unwrap();
+    socket.bind_autopid().unwrap();
+    let mut socket = NetlinkSocket::vectored_from_socket(socket);
 
     let req: GetAllLinkMsgBuilder<_> = socket.message_builder(());
     let links = req.call().unwrap();
