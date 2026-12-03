@@ -250,6 +250,33 @@ mod kernel {
         });
     }
 
+    /// With strict checking, the kernel rejects a link dump filtering on an index from
+    /// the dump callback, so the error comes back as the status of `NLMSG_DONE`
+    #[test]
+    fn call_reports_a_dump_failing_in_nlmsg_done() {
+        const EINVAL: i32 = 22;
+
+        let mut socket =
+            NetlinkSocket::vectored_from_socket(autobound(NlSocketType::NETLINK_ROUTE, 0));
+        socket.socket.set_strict_checking().unwrap();
+        let mut request: GetAllLinkMsgBuilder<_> = socket.message_builder(());
+        request.if_info_msg = crate::rtnetlink::link::IfInfoMsg::new(1);
+
+        match RequestBuilder::call(request) {
+            Err(crate::ResponseError::HeaderParse(NlMsgHeaderParseError::Netlink(
+                errno,
+                ext_ack,
+            ))) => {
+                assert_eq!(errno, EINVAL);
+                assert_eq!(
+                    ext_ack.message.as_deref(),
+                    Some("Filter by device index not supported for link dumps")
+                );
+            }
+            other => panic!("expected a netlink error, got {other:?}"),
+        }
+    }
+
     /// Another process may only unicast to a `NETLINK_ROUTE` socket with
     /// `CAP_NET_ADMIN`, so this needs a disposable user and network namespace,
     /// for instance:
