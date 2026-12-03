@@ -47,7 +47,7 @@ fn message(r#type: u16, flags: u16, seq: u32, payload: &[u8]) -> Vec<u8> {
 
 /// an NLMSG_ERROR reply, an acknowledgement when `error` is 0
 fn ack(seq: u32, error: i32) -> Vec<u8> {
-    let mut payload = (-error).to_le_bytes().to_vec();
+    let mut payload = (-error).to_ne_bytes().to_vec();
     payload.extend_from_slice(&message(0x10, NLM_F_REQUEST, seq, &[]));
     message(NLMSG_ERROR, 0, seq, &payload)
 }

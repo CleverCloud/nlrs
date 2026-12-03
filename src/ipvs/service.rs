@@ -73,7 +73,10 @@ pub enum ServiceAttribute {
     Scheduler(String),
     // TODO Flags(),
     Timeout(u32),
-    Netmask(u32),
+    /// the persistence netmask, the 4 bytes the kernel sends, like
+    /// [`NewServiceMessageBuilder::set_netmask`] takes them: the mask octets for an ipv4
+    /// service (`[255, 255, 255, 0]`), the prefix length as `u32::to_ne_bytes` for ipv6
+    Netmask([u8; 4]),
     // TODO Stats(),
     PersistenceEngine(String),
     // TODO Stats64(),
@@ -153,7 +156,7 @@ pub fn read_get_service_attr(
         service_attributes::IPVS_SVC_ATTR_NETMASK => crate::netlink::attr::recover_read(
             reader,
             attribute.len as usize,
-            crate::netlink::attr::read_u32_attr,
+            crate::netlink::attr::read_array_attr,
             crate::ResponseError::ProtocolParse(GetServiceParseError::UnparsableNetmask),
         )
         .map(ServiceAttribute::Netmask),
@@ -431,6 +434,9 @@ impl<'a, Buffer: std::io::Write> NewServiceMessageBuilder<'a, Buffer> {
     }
 
     /// set ipvs service network mask
+    ///
+    /// the kernel takes these 4 bytes as they are: the mask octets for an ipv4 service,
+    /// the prefix length as `u32::to_ne_bytes` for ipv6
     #[inline]
     pub fn set_netmask(&mut self, netmask: [u8; 4]) {
         self.netmask = netmask;
@@ -651,16 +657,12 @@ impl<'a, Buffer: std::io::Write> GenericMessageBuilder<'a>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::netlink::attr::{NlAttribute, write_be_u16_attr, write_slice_attr, write_u16_attr};
+    use crate::netlink::attr::{
+        NlAttribute, write_array_attr, write_be_u16_attr, write_slice_attr, write_u16_attr,
+    };
 
-    #[test]
-    fn service_keeps_unknown_attribute_payload() {
-        let mut nested = Vec::new();
-        write_u16_attr(&mut nested, service_attributes::IPVS_SVC_ATTR_AF, 2).unwrap();
-        // 5 bytes payload, padded to 8 on the wire
-        write_slice_attr(&mut nested, 0x7ff0, &[1, 2, 3, 4, 5]).unwrap();
-        write_be_u16_attr(&mut nested, service_attributes::IPVS_SVC_ATTR_PORT, 80).unwrap();
-
+    /// a get-service reply carrying the `nested` service attributes
+    fn service_message(nested: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         crate::genetlink::msg::GeNlMsgHeader::new(0, 0)
             .write(&mut bytes)
@@ -671,7 +673,39 @@ mod tests {
         }
         .write(&mut bytes)
         .unwrap();
-        bytes.extend_from_slice(&nested);
+        bytes.extend_from_slice(nested);
+        bytes
+    }
+
+    #[test]
+    fn service_reads_netmask_bytes_as_sent() {
+        // nla_put_be32 sends the 4 bytes of svc->netmask unchanged: the mask octets for ipv4,
+        // the prefix length in host byte order for ipv6 (ip_vs_add_service reads it unswapped)
+        for netmask in [0xffff_ff00u32.to_be_bytes(), 64u32.to_ne_bytes()] {
+            let mut nested = Vec::new();
+            write_array_attr(
+                &mut nested,
+                service_attributes::IPVS_SVC_ATTR_NETMASK,
+                netmask,
+            )
+            .unwrap();
+            let bytes = service_message(&nested);
+
+            let attributes = read_get_service_msg(&mut bytes.as_slice(), bytes.len())
+                .expect("service should parse");
+            assert_eq!(attributes, [ServiceAttribute::Netmask(netmask)]);
+        }
+    }
+
+    #[test]
+    fn service_keeps_unknown_attribute_payload() {
+        let mut nested = Vec::new();
+        write_u16_attr(&mut nested, service_attributes::IPVS_SVC_ATTR_AF, 2).unwrap();
+        // 5 bytes payload, padded to 8 on the wire
+        write_slice_attr(&mut nested, 0x7ff0, &[1, 2, 3, 4, 5]).unwrap();
+        write_be_u16_attr(&mut nested, service_attributes::IPVS_SVC_ATTR_PORT, 80).unwrap();
+
+        let bytes = service_message(&nested);
 
         let attributes =
             read_get_service_msg(&mut bytes.as_slice(), bytes.len()).expect("service should parse");

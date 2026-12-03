@@ -189,7 +189,7 @@ mod tests {
         let (_, written) = builder.build().expect("build should succeed");
         assert!(written > 0);
         assert!(
-            buffer.windows(2).any(|w| w == 687u16.to_le_bytes()),
+            buffer.windows(2).any(|w| w == 687u16.to_ne_bytes()),
             "vlan id bytes not found in message"
         );
         assert!(buffer.windows(4).any(|w| w == b"vlan"));

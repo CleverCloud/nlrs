@@ -130,16 +130,16 @@ mod tests {
         .expect("build should succeed");
 
         let mut expected = Vec::new();
-        expected.extend_from_slice(&44u32.to_le_bytes()); // nlmsg_len
-        expected.extend_from_slice(&super::super::RTM_NEWLINK.to_le_bytes());
-        expected.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_le_bytes());
-        expected.extend_from_slice(&7u32.to_le_bytes()); // nlmsg_seq
-        expected.extend_from_slice(&0u32.to_le_bytes()); // nlmsg_pid
+        expected.extend_from_slice(&44u32.to_ne_bytes()); // nlmsg_len
+        expected.extend_from_slice(&super::super::RTM_NEWLINK.to_ne_bytes());
+        expected.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
+        expected.extend_from_slice(&7u32.to_ne_bytes()); // nlmsg_seq
+        expected.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid
         expected.extend_from_slice(&[super::super::AF_PACKET, 0, 0, 0]); // family, pad, type
-        expected.extend_from_slice(&5i32.to_le_bytes()); // ifi_index
+        expected.extend_from_slice(&5i32.to_ne_bytes()); // ifi_index
         expected.extend_from_slice(&[0; 8]); // ifi_flags, ifi_change
-        expected.extend_from_slice(&12u16.to_le_bytes()); // nla_len: 4 + "uplink0\0"
-        expected.extend_from_slice(&super::super::link_attributes::IFLA_IFNAME.to_le_bytes());
+        expected.extend_from_slice(&12u16.to_ne_bytes()); // nla_len: 4 + "uplink0\0"
+        expected.extend_from_slice(&super::super::link_attributes::IFLA_IFNAME.to_ne_bytes());
         expected.extend_from_slice(b"uplink0\0");
 
         assert_eq!(buffer, expected);

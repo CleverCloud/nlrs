@@ -351,7 +351,7 @@ fn read_error_payload(
         .ok_or(std::io::ErrorKind::UnexpectedEof)?;
 
     Ok((
-        i32::from_le_bytes(err),
+        i32::from_ne_bytes(err),
         parse_ext_ack(header.flags, &payload),
     ))
 }
@@ -585,7 +585,7 @@ mod tests {
 
     /// an NLMSG_ERROR message carrying `error` and a zeroed copy of the request header
     fn error_message(error: i32) -> Vec<u8> {
-        let mut payload = error.to_le_bytes().to_vec();
+        let mut payload = error.to_ne_bytes().to_vec();
         payload.extend_from_slice(&[0u8; NlMsgHeader::SIZE]);
         message(types::NLMSG_ERROR, &payload)
     }
@@ -838,7 +838,10 @@ mod tests {
     fn request(len: u32, payload: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&len.to_ne_bytes());
-        bytes.extend_from_slice(&[0x10, 0, 0x05, 0x06]); // RTM_NEWLINK, flags
+        bytes.extend_from_slice(&RTM_NEWLINK.to_ne_bytes());
+        let flags =
+            flags::NLM_F_REQUEST | flags::NLM_F_ACK | flags::NLM_F_EXCL | flags::NLM_F_CREATE;
+        bytes.extend_from_slice(&flags.to_ne_bytes());
         bytes.extend_from_slice(&1u32.to_ne_bytes()); // seq
         bytes.extend_from_slice(&0u32.to_ne_bytes()); // pid
         bytes.extend_from_slice(payload);
@@ -847,7 +850,7 @@ mod tests {
 
     /// an `NLMSG_ERROR` message: `-errno`, the echoed request, then the raw attribute bytes
     fn ext_ack_error_message(flags: u16, errno: i32, request: &[u8], attrs: &[u8]) -> Vec<u8> {
-        let mut payload = (-errno).to_le_bytes().to_vec();
+        let mut payload = (-errno).to_ne_bytes().to_vec();
         payload.extend_from_slice(request);
         payload.resize(super::super::attr::nl_attr_align(payload.len()), 0);
         payload.extend_from_slice(attrs);
@@ -954,9 +957,10 @@ mod tests {
     #[test]
     fn malformed_extended_ack_keeps_what_was_parsed() {
         // an attribute shorter than its own header, then one longer than the message
-        for trailing in [[2u8, 0, 9, 0], [0xff, 0, 9, 0]] {
+        for len in [2u16, 0xff] {
             let mut attrs = attr(NLMSGERR_ATTR_MSG, b"first\0");
-            attrs.extend_from_slice(&trailing);
+            attrs.extend_from_slice(&len.to_ne_bytes());
+            attrs.extend_from_slice(&9u16.to_ne_bytes());
             let bytes = ext_ack_error_message(
                 flags::NLM_F_CAPPED | flags::NLM_F_ACK_TLVS,
                 EINVAL,

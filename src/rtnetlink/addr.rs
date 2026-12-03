@@ -725,7 +725,7 @@ mod tests {
         header.flags = crate::netlink::msg::flags::NLM_F_MULTI;
         header.set_playload_length(4);
         header.write(&mut bytes).unwrap();
-        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_ne_bytes());
 
         let addresses = <GetAllAddressMsgBuilder<'_, Vec<u8>> as MessageBuilder>::parse_response(
             &mut &bytes[..],

@@ -430,7 +430,7 @@ mod tests {
 
         let mut bytes = Vec::new();
         header.write(&mut bytes).unwrap();
-        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_ne_bytes());
         bytes
     }
 
@@ -690,7 +690,7 @@ mod tests {
         .unwrap();
         let mut bytes = link_message(1, &attributes);
         // a single link answer is not a multipart message and has no NLMSG_DONE
-        bytes[6..8].copy_from_slice(&0u16.to_le_bytes());
+        bytes[6..8].copy_from_slice(&0u16.to_ne_bytes());
 
         let mut reader = &bytes[..];
         let link = <GetLinkMsgBuilder<'_, Vec<u8>> as MessageBuilder>::parse_response(&mut reader)
@@ -708,7 +708,7 @@ mod tests {
         header.set_playload_length(4 + NlMsgHeader::SIZE);
         let mut bytes = Vec::new();
         header.write(&mut bytes).unwrap();
-        bytes.extend_from_slice(&(-19i32).to_le_bytes());
+        bytes.extend_from_slice(&(-19i32).to_ne_bytes());
         NlMsgHeader::new_with_seq_and_pid(1, 0)
             .write(&mut bytes)
             .unwrap();
@@ -770,7 +770,7 @@ mod tests {
             [
                 (
                     super::super::link_attributes::IFLA_TXQLEN,
-                    &1000u32.to_le_bytes()[..]
+                    &1000u32.to_ne_bytes()[..]
                 ),
                 (0x7ff0, &[1, 2, 3, 4, 5][..]),
             ]
