@@ -117,14 +117,14 @@ pub fn write_u8_attr(
     };
 
     written_bytes += attr.write(writer)?;
-    written_bytes += writer.write(&u8::to_le_bytes(value))?;
+    written_bytes += writer.write(&u8::to_ne_bytes(value))?;
 
     written_bytes += nl_attr_align_writer(writer, written_bytes)?;
 
     Ok(written_bytes)
 }
 
-/// try to write an u16
+/// try to write an u16 in host byte order
 pub fn write_u16_attr(
     writer: &mut impl std::io::Write,
     r#type: u16,
@@ -137,7 +137,7 @@ pub fn write_u16_attr(
     };
 
     written_bytes += attr.write(writer)?;
-    written_bytes += writer.write(&u16::to_le_bytes(value))?;
+    written_bytes += writer.write(&u16::to_ne_bytes(value))?;
 
     written_bytes += nl_attr_align_writer(writer, written_bytes)?;
 
@@ -164,7 +164,7 @@ pub fn write_be_u16_attr(
     Ok(written_bytes)
 }
 
-/// try to write an u32
+/// try to write an u32 in host byte order
 pub fn write_u32_attr(
     writer: &mut impl std::io::Write,
     r#type: u16,
@@ -177,14 +177,14 @@ pub fn write_u32_attr(
     };
 
     written_bytes += attr.write(writer)?;
-    written_bytes += writer.write(&u32::to_le_bytes(value))?;
+    written_bytes += writer.write(&u32::to_ne_bytes(value))?;
 
     written_bytes += nl_attr_align_writer(writer, written_bytes)?;
 
     Ok(written_bytes)
 }
 
-/// try to write an u64
+/// try to write an u64 in host byte order
 pub fn write_u64_attr(
     writer: &mut impl std::io::Write,
     r#type: u16,
@@ -197,14 +197,14 @@ pub fn write_u64_attr(
     };
 
     written_bytes += attr.write(writer)?;
-    written_bytes += writer.write(&u64::to_le_bytes(value))?;
+    written_bytes += writer.write(&u64::to_ne_bytes(value))?;
 
     written_bytes += nl_attr_align_writer(writer, written_bytes)?;
 
     Ok(written_bytes)
 }
 
-/// try to write an u128
+/// try to write an u128 in host byte order
 pub fn write_u128_attr(
     writer: &mut impl std::io::Write,
     r#type: u16,
@@ -217,14 +217,14 @@ pub fn write_u128_attr(
     };
 
     written_bytes += attr.write(writer)?;
-    written_bytes += writer.write(&u128::to_le_bytes(value))?;
+    written_bytes += writer.write(&u128::to_ne_bytes(value))?;
 
     written_bytes += nl_attr_align_writer(writer, written_bytes)?;
 
     Ok(written_bytes)
 }
 
-/// try to write an i32
+/// try to write an i32 in host byte order
 pub fn write_i32_attr(
     writer: &mut impl std::io::Write,
     r#type: u16,
@@ -237,7 +237,7 @@ pub fn write_i32_attr(
     };
 
     written_bytes += attr.write(writer)?;
-    written_bytes += writer.write(&i32::to_le_bytes(value))?;
+    written_bytes += writer.write(&i32::to_ne_bytes(value))?;
 
     written_bytes += nl_attr_align_writer(writer, written_bytes)?;
 
@@ -390,7 +390,7 @@ pub fn read_u8_attr(
     }
 }
 
-/// try to read an u16, does not read bytes otherwise
+/// try to read an u16 in host byte order, does not read bytes otherwise
 pub fn read_u16_attr(
     reader: &mut impl std::io::Read,
     len: usize,
@@ -398,7 +398,7 @@ pub fn read_u16_attr(
     if len == 2 {
         let mut buff = [0u8; 2];
         reader.read_exact(&mut buff)?;
-        Ok(Some(u16::from_le_bytes(buff)))
+        Ok(Some(u16::from_ne_bytes(buff)))
     } else {
         Ok(None)
     }
@@ -418,7 +418,7 @@ pub fn read_be_u16_attr(
     }
 }
 
-/// try to read an u32, does not read bytes otherwise
+/// try to read an u32 in host byte order, does not read bytes otherwise
 pub fn read_u32_attr(
     reader: &mut impl std::io::Read,
     len: usize,
@@ -426,13 +426,13 @@ pub fn read_u32_attr(
     if len == 4 {
         let mut buff = [0u8; 4];
         reader.read_exact(&mut buff)?;
-        Ok(Some(u32::from_le_bytes(buff)))
+        Ok(Some(u32::from_ne_bytes(buff)))
     } else {
         Ok(None)
     }
 }
 
-/// try to read an i32, does not read bytes otherwise
+/// try to read an i32 in host byte order, does not read bytes otherwise
 pub fn read_i32_attr(
     reader: &mut impl std::io::Read,
     len: usize,
@@ -440,13 +440,13 @@ pub fn read_i32_attr(
     if len == 4 {
         let mut buff = [0u8; 4];
         reader.read_exact(&mut buff)?;
-        Ok(Some(i32::from_le_bytes(buff)))
+        Ok(Some(i32::from_ne_bytes(buff)))
     } else {
         Ok(None)
     }
 }
 
-/// try to read a u64, does not read bytes otherwise
+/// try to read a u64 in host byte order, does not read bytes otherwise
 pub fn read_u64_attr(
     reader: &mut impl std::io::Read,
     len: usize,
@@ -454,13 +454,13 @@ pub fn read_u64_attr(
     if len == 8 {
         let mut buff = [0u8; 8];
         reader.read_exact(&mut buff)?;
-        Ok(Some(u64::from_le_bytes(buff)))
+        Ok(Some(u64::from_ne_bytes(buff)))
     } else {
         Ok(None)
     }
 }
 
-/// try to read a u128, does not read bytes otherwise
+/// try to read a u128 in host byte order, does not read bytes otherwise
 pub fn read_u128_attr(
     reader: &mut impl std::io::Read,
     len: usize,
@@ -468,7 +468,7 @@ pub fn read_u128_attr(
     if len == 16 {
         let mut buff = [0u8; 16];
         reader.read_exact(&mut buff)?;
-        Ok(Some(u128::from_le_bytes(buff)))
+        Ok(Some(u128::from_ne_bytes(buff)))
     } else {
         Ok(None)
     }
@@ -637,5 +637,87 @@ impl<'a, R: std::io::Read, O> Iterator for NlAttributeIter<'a, R, O> {
         }
 
         Some(Ok(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// the bytes of an attribute of `r#type` carrying `payload`, padded to 4 bytes,
+    /// with its header in host byte order like the kernel writes it
+    fn attribute(r#type: u16, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&((NlAttribute::SIZE + payload.len()) as u16).to_ne_bytes());
+        bytes.extend_from_slice(&r#type.to_ne_bytes());
+        bytes.extend_from_slice(payload);
+        bytes.resize(nl_attr_align(bytes.len()), 0);
+        bytes
+    }
+
+    // values whose bytes all differ, so a byte swap cannot go unnoticed on either endianness
+    const U16: u16 = 0x0102;
+    const U32: u32 = 0x0102_0304;
+    const U64: u64 = 0x0102_0304_0506_0708;
+    const U128: u128 = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+    const I32: i32 = -0x0102_0304;
+
+    #[test]
+    fn integer_attributes_are_written_in_host_byte_order() {
+        let mut bytes = Vec::new();
+        write_u16_attr(&mut bytes, 1, U16).unwrap();
+        assert_eq!(bytes, attribute(1, &U16.to_ne_bytes()));
+
+        let mut bytes = Vec::new();
+        write_u32_attr(&mut bytes, 2, U32).unwrap();
+        assert_eq!(bytes, attribute(2, &U32.to_ne_bytes()));
+
+        let mut bytes = Vec::new();
+        write_u64_attr(&mut bytes, 3, U64).unwrap();
+        assert_eq!(bytes, attribute(3, &U64.to_ne_bytes()));
+
+        let mut bytes = Vec::new();
+        write_u128_attr(&mut bytes, 4, U128).unwrap();
+        assert_eq!(bytes, attribute(4, &U128.to_ne_bytes()));
+
+        let mut bytes = Vec::new();
+        write_i32_attr(&mut bytes, 5, I32).unwrap();
+        assert_eq!(bytes, attribute(5, &I32.to_ne_bytes()));
+    }
+
+    #[test]
+    fn integer_attributes_are_read_in_host_byte_order() {
+        assert_eq!(
+            read_u16_attr(&mut &U16.to_ne_bytes()[..], 2).unwrap(),
+            Some(U16)
+        );
+        assert_eq!(
+            read_u32_attr(&mut &U32.to_ne_bytes()[..], 4).unwrap(),
+            Some(U32)
+        );
+        assert_eq!(
+            read_u64_attr(&mut &U64.to_ne_bytes()[..], 8).unwrap(),
+            Some(U64)
+        );
+        assert_eq!(
+            read_u128_attr(&mut &U128.to_ne_bytes()[..], 16).unwrap(),
+            Some(U128)
+        );
+        assert_eq!(
+            read_i32_attr(&mut &I32.to_ne_bytes()[..], 4).unwrap(),
+            Some(I32)
+        );
+    }
+
+    #[test]
+    fn be_u16_attributes_stay_big_endian() {
+        // ports are __be16 on the wire whatever the host
+        let mut bytes = Vec::new();
+        write_be_u16_attr(&mut bytes, 1, U16).unwrap();
+        assert_eq!(bytes, attribute(1, &[0x01, 0x02]));
+        assert_eq!(
+            read_be_u16_attr(&mut &[0x01, 0x02][..], 2).unwrap(),
+            Some(U16)
+        );
     }
 }

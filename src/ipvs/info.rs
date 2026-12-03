@@ -49,24 +49,16 @@ pub fn read_get_info_attr(
 ) -> Result<GetInfoAttribute, crate::ResponseError<GetInfoParseError>> {
     match attribute.r#type {
         attributes::IPVS_INFO_ATTR_VERSION => {
-            const IPVS_INFO_ATTR_VERSION_SIZE: usize = 4;
-            if attribute.len as usize == IPVS_INFO_ATTR_VERSION_SIZE {
-                let mut buff = [0u8; IPVS_INFO_ATTR_VERSION_SIZE];
-                reader.read_exact(&mut buff)?;
-
-                let major = buff[0];
-                let minor = buff[1];
-                let patch = buff[2];
-
-                Ok(GetInfoAttribute::Version {
-                    major,
-                    minor,
-                    patch,
-                })
-            } else {
-                Err(crate::ResponseError::ProtocolParse(
+            match crate::netlink::attr::read_u32_attr(reader, attribute.len as usize)? {
+                // IP_VS_VERSION_CODE, a host order u32: major << 16 | minor << 8 | patch
+                Some(version) => Ok(GetInfoAttribute::Version {
+                    major: (version >> 16) as u8,
+                    minor: (version >> 8) as u8,
+                    patch: version as u8,
+                }),
+                None => Err(crate::ResponseError::ProtocolParse(
                     GetInfoParseError::UnparsableVersion,
-                ))
+                )),
             }
         }
 
@@ -206,12 +198,8 @@ mod tests {
         crate::genetlink::msg::GeNlMsgHeader::new(0, 0)
             .write(&mut bytes)
             .unwrap();
-        write_slice_attr(
-            &mut bytes,
-            attributes::IPVS_INFO_ATTR_VERSION,
-            &[1, 2, 3, 0],
-        )
-        .unwrap();
+        // IP_VS_VERSION_CODE of version 1.2.3, as the kernel sends it with nla_put_u32
+        write_u32_attr(&mut bytes, attributes::IPVS_INFO_ATTR_VERSION, 0x01_02_03).unwrap();
         // 5 bytes payload, padded to 8 on the wire
         write_slice_attr(&mut bytes, 0x7ff0, &[1, 2, 3, 4, 5]).unwrap();
         write_u32_attr(&mut bytes, attributes::IPVS_INFO_ATTR_CONN_TAB_SIZE, 4096).unwrap();
