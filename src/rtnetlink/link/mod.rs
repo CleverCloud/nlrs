@@ -25,15 +25,40 @@ pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
 pub const RTM_GETLINK: u16 = 18;
 
+/// `struct ifinfomsg`, the fixed header of link messages
+///
+/// ```
+/// use nlrs::rtnetlink::link::{IfInfoMsg, devices_flags::IFF_UP, link_types::ARPHRD_ETHER};
+///
+/// let mut bytes = Vec::new();
+/// IfInfoMsg {
+///     ifi_type: ARPHRD_ETHER,
+///     ifi_flags: IFF_UP,
+///     ..IfInfoMsg::new(2)
+/// }
+/// .write(&mut bytes)
+/// .unwrap();
+///
+/// let header = IfInfoMsg::read(&mut bytes.as_slice()).unwrap();
+/// // the struct is packed: copy the fields out, a reference to one is refused (E0793)
+/// let (index, link_type, flags) = (header.ifi_index, header.ifi_type, header.ifi_flags);
+/// assert_eq!((index, link_type, flags), (2, ARPHRD_ETHER, IFF_UP));
+/// ```
 #[derive(Debug)]
 #[repr(C, packed)]
 pub struct IfInfoMsg {
-    ifi_family: u8,
-    _ifi_pad: u8,
-    ifi_type: u16,
-    ifi_index: i32,
-    ifi_flags: u32,
-    ifi_change: u32,
+    /// address family, `AF_UNSPEC` in kernel answers
+    pub ifi_family: u8,
+    /// `__ifi_pad`, unused
+    pub _ifi_pad: u8,
+    /// link hardware type, see [`link_types`]
+    pub ifi_type: u16,
+    /// interface (link) index
+    pub ifi_index: i32,
+    /// device flags, see [`devices_flags`]
+    pub ifi_flags: u32,
+    /// mask of the [`devices_flags`] a request changes, or a notification reports as changed
+    pub ifi_change: u32,
 }
 
 // SAFETY: #[repr(C, packed)] with integer fields only, so every byte pattern is valid.
@@ -105,6 +130,38 @@ pub mod devices_flags {
     pub const IFF_LOWER_UP: u32 = 1 << 16;
     pub const IFF_DORMANT: u32 = 1 << 17;
     pub const IFF_ECHO: u32 = 1 << 18;
+}
+
+/// link hardware types (`ARPHRD_*` of `include/uapi/linux/if_arp.h`), found in `ifi_type`
+///
+/// only the most common ones are listed here
+pub mod link_types {
+    /// Ethernet, and the virtual links that carry Ethernet frames: veth, bridge, vlan, ...
+    pub const ARPHRD_ETHER: u16 = 1;
+    /// InfiniBand
+    pub const ARPHRD_INFINIBAND: u16 = 32;
+    /// Controller Area Network
+    pub const ARPHRD_CAN: u16 = 280;
+    /// point-to-point protocol
+    pub const ARPHRD_PPP: u16 = 512;
+    /// ipip tunnel
+    pub const ARPHRD_TUNNEL: u16 = 768;
+    /// ip6ip6 tunnel
+    pub const ARPHRD_TUNNEL6: u16 = 769;
+    /// loopback device
+    pub const ARPHRD_LOOPBACK: u16 = 772;
+    /// sit tunnel, ipv6 in ipv4
+    pub const ARPHRD_SIT: u16 = 776;
+    /// gre tunnel over ipv4
+    pub const ARPHRD_IPGRE: u16 = 778;
+    /// gre tunnel over ipv6
+    pub const ARPHRD_IP6GRE: u16 = 823;
+    /// netlink monitor (nlmon)
+    pub const ARPHRD_NETLINK: u16 = 824;
+    /// nothing is known of the link layer
+    pub const ARPHRD_VOID: u16 = 0xffff;
+    /// no link layer header, e.g. tun or wireguard
+    pub const ARPHRD_NONE: u16 = 0xfffe;
 }
 
 pub mod link_attributes {

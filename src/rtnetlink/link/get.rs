@@ -28,13 +28,43 @@ pub enum GetLinkParseError {
 #[derive(Debug)]
 pub struct RawLinkDetails {
     pub index: i32,
+    /// `ifi_type`, the link hardware type, see [`super::link_types`]
+    pub link_type: u16,
+    /// `ifi_flags`, see [`super::devices_flags`]
+    pub flags: u32,
     pub attributes: Vec<super::LinkAttribute>,
 }
 
+/// a link, as listed by `ip link show`
+///
+/// ```rust
+/// use nlrs::{
+///     netlink::socket::NlSocketType,
+///     rtnetlink::link::{GetAllLinkMsgBuilder, devices_flags::IFF_UP, link_types::ARPHRD_ETHER},
+///     socket::{NetlinkSocket, RequestBuilder},
+/// };
+///
+/// if let Ok(mut socket) = NetlinkSocket::new_vectored(NlSocketType::NETLINK_ROUTE) {
+///     let req: GetAllLinkMsgBuilder<_> = socket.message_builder(());
+///     // the Ethernet links that are administratively up
+///     for link in req.call().into_iter().flatten() {
+///         if link.link_type == ARPHRD_ETHER && link.flags & IFF_UP != 0 {
+///             println!("{}", link.name);
+///         }
+///     }
+/// }
+/// ```
 #[derive(Debug)]
 pub struct LinkDetails {
     pub index: i32,
     pub name: String,
+    /// `ifi_type`, the link hardware type, see [`super::link_types`]
+    ///
+    /// not to be confused with the link kind (`bridge`, `veth`, ...), see [`super::LinkInfo`]
+    pub link_type: u16,
+    /// `ifi_flags`, see [`super::devices_flags`]: [`super::devices_flags::IFF_UP`] is the
+    /// administrative state, `IFLA_OPERSTATE` the operational one
+    pub flags: u32,
     pub attributes: Vec<super::LinkAttribute>,
 }
 
@@ -55,6 +85,8 @@ impl TryFrom<RawLinkDetails> for LinkDetails {
         Ok(Self {
             index: value.index,
             name: interface_name.ok_or(GetLinkParseError::NoInterfaceName)?,
+            link_type: value.link_type,
+            flags: value.flags,
             attributes: value.attributes,
         })
     }
@@ -217,6 +249,8 @@ pub fn read_link_msg(
 
     Ok(RawLinkDetails {
         index: infos.ifi_index,
+        link_type: infos.ifi_type,
+        flags: infos.ifi_flags,
         attributes: attributes?,
     })
 }
@@ -407,6 +441,17 @@ mod tests {
 
     /// one `RTM_NEWLINK` message of a dump, carrying the given attribute bytes
     fn link_message(index: i32, attributes: &[u8]) -> Vec<u8> {
+        link_message_with_type_and_flags(index, 0, 0, 0, attributes)
+    }
+
+    /// one `RTM_NEWLINK` message of a dump, its `ifinfomsg` written field by field
+    fn link_message_with_type_and_flags(
+        index: i32,
+        link_type: u16,
+        flags: u32,
+        change: u32,
+        attributes: &[u8],
+    ) -> Vec<u8> {
         let mut header = NlMsgHeader::new_with_seq_and_pid(1, 0);
         header.r#type = super::super::RTM_NEWLINK;
         header.flags = crate::netlink::msg::flags::NLM_F_MULTI;
@@ -414,11 +459,87 @@ mod tests {
 
         let mut bytes = Vec::new();
         header.write(&mut bytes).unwrap();
-        super::super::IfInfoMsg::new(index)
-            .write(&mut bytes)
-            .unwrap();
+        bytes.extend_from_slice(&[0, 0]); // ifi_family AF_UNSPEC, __ifi_pad
+        bytes.extend_from_slice(&link_type.to_ne_bytes());
+        bytes.extend_from_slice(&index.to_ne_bytes());
+        bytes.extend_from_slice(&flags.to_ne_bytes());
+        bytes.extend_from_slice(&change.to_ne_bytes());
         bytes.extend_from_slice(attributes);
         bytes
+    }
+
+    fn name_attribute(name: &str) -> Vec<u8> {
+        let mut attributes = Vec::new();
+        write_string_attr(
+            &mut attributes,
+            super::super::link_attributes::IFLA_IFNAME,
+            name,
+        )
+        .unwrap();
+        attributes
+    }
+
+    const LO_FLAGS: u32 = super::super::devices_flags::IFF_UP
+        | super::super::devices_flags::IFF_LOOPBACK
+        | super::super::devices_flags::IFF_RUNNING
+        | super::super::devices_flags::IFF_LOWER_UP;
+
+    #[test]
+    fn read_link_msg_keeps_type_and_flags() {
+        let bytes = link_message_with_type_and_flags(
+            1,
+            super::super::link_types::ARPHRD_LOOPBACK,
+            LO_FLAGS,
+            0,
+            &name_attribute("lo"),
+        );
+
+        let mut reader = &bytes[NlMsgHeader::SIZE..];
+        let raw = read_link_msg(&mut reader, bytes.len() - NlMsgHeader::SIZE)
+            .expect("link message should parse");
+        assert!(reader.is_empty());
+        assert_eq!(raw.index, 1);
+        assert_eq!(raw.link_type, 772);
+        assert_eq!(raw.flags, 0x1_0049);
+    }
+
+    #[test]
+    fn dump_reads_type_and_flags() {
+        use super::super::devices_flags::{
+            IFF_BROADCAST, IFF_LOWER_UP, IFF_MULTICAST, IFF_RUNNING, IFF_UP,
+        };
+        use super::super::link_types::{ARPHRD_ETHER, ARPHRD_LOOPBACK};
+
+        let eth0_flags = IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST | IFF_LOWER_UP;
+        let mut bytes = link_message_with_type_and_flags(
+            1,
+            ARPHRD_LOOPBACK,
+            LO_FLAGS,
+            0,
+            &name_attribute("lo"),
+        );
+        // `ifi_change` (set in notifications) must not be read as flags
+        bytes.extend(link_message_with_type_and_flags(
+            2,
+            ARPHRD_ETHER,
+            eth0_flags,
+            u32::MAX,
+            &name_attribute("eth0"),
+        ));
+        bytes.extend(done_message());
+
+        let links = parse_dump(&bytes);
+        let summary: Vec<(i32, &str, u16, u32)> = links
+            .iter()
+            .map(|link| (link.index, link.name.as_str(), link.link_type, link.flags))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (1, "lo", ARPHRD_LOOPBACK, LO_FLAGS),
+                (2, "eth0", ARPHRD_ETHER, eth0_flags),
+            ]
+        );
     }
 
     /// the `NLMSG_DONE` message ending a dump

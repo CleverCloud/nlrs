@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 use super::{
-    AddLinkMsgBuilder, GetLinkInput, GetLinkMsgBuilder, LinkAttribute, LinkDetails, LinkInfo,
+    AddLinkMsgBuilder, GetAllLinkMsgBuilder, GetLinkInput, GetLinkMsgBuilder, LinkAttribute,
+    LinkDetails, LinkInfo, SetUpLinkMsgBuilder,
+    devices_flags::{IFF_LOOPBACK, IFF_LOWER_UP, IFF_RUNNING, IFF_UP},
+    link_types::{ARPHRD_ETHER, ARPHRD_LOOPBACK},
     master::{SetMasterInput, SetMasterMsgBuilder},
     mtu::{SetMtuInput, SetMtuMsgBuilder},
     name::{SetNameInput, SetNameMsgBuilder},
@@ -22,6 +25,26 @@ fn link_info(link: &LinkDetails) -> Option<&LinkInfo> {
             LinkAttribute::LinkInfo(link_info) => Some(link_info),
             _ => None,
         })
+}
+
+/// every network namespace has a loopback link, readable without privileges
+#[test]
+fn loopback_link_type_and_flags_from_the_kernel() {
+    let mut socket = NetlinkSocket::new_vectored(NlSocketType::NETLINK_ROUTE).unwrap();
+
+    let req: GetAllLinkMsgBuilder<_> = socket.message_builder(());
+    let links = req.call().unwrap();
+    let lo = links
+        .iter()
+        .find(|link| link.name == "lo")
+        .expect("dump should list lo");
+    assert_eq!(lo.link_type, ARPHRD_LOOPBACK);
+    assert_ne!(lo.flags & IFF_LOOPBACK, 0, "flags {:#x}", lo.flags);
+
+    let req: GetLinkMsgBuilder<_> = socket.message_builder(GetLinkInput::Name("lo".into()));
+    let lo = req.call().unwrap();
+    assert_eq!(lo.link_type, ARPHRD_LOOPBACK);
+    assert_ne!(lo.flags & IFF_LOOPBACK, 0, "flags {:#x}", lo.flags);
 }
 
 /// Runs the link and address messages against the kernel. Needs a disposable network namespace
@@ -46,6 +69,8 @@ fn link_and_address_messages_against_the_kernel() {
     let req: GetLinkMsgBuilder<_> = socket.message_builder(GetLinkInput::Name("nlrs-br0".into()));
     let bridge = req.call().unwrap();
     assert_eq!(bridge.name, "nlrs-br0");
+    assert_eq!(bridge.link_type, ARPHRD_ETHER);
+    assert_eq!(bridge.flags & IFF_UP, 0, "flags {:#x}", bridge.flags);
     assert_eq!(
         link_info(&bridge).and_then(|i| i.kind.as_deref()),
         Some("bridge")
@@ -106,6 +131,16 @@ fn link_and_address_messages_against_the_kernel() {
             _
         )))
     ));
+
+    // a loopback set up is running with its carrier on
+    let req: GetLinkMsgBuilder<_> = socket.message_builder(GetLinkInput::Name("lo".into()));
+    let lo = req.call().unwrap();
+    let req: SetUpLinkMsgBuilder<_> = socket.message_builder(lo.index);
+    req.call().unwrap();
+    let req: GetLinkMsgBuilder<_> = socket.message_builder(GetLinkInput::Index(lo.index));
+    let lo = req.call().unwrap();
+    let up = IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP;
+    assert_eq!(lo.flags & up, up, "flags {:#x}", lo.flags);
 
     // address with a validated prefix length, then its flags and scope
     let mut req: AddAddressMsgBuilder<_> = socket.message_builder(AddressInput::new(
