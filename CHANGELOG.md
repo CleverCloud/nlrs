@@ -7,9 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### ✍️ Changed
+
+- **Behaviour change:** a dump that fails is no longer returned as a successful, empty or truncated list. `NlMsgIter`, and so every dump parser and `call`, now reads the status the kernel puts in the `NLMSG_DONE` message ending a dump: a negative status, such as `-EINVAL` from a strict-checking validation or `-EMSGSIZE`, is returned as `NlMsgHeaderParseError::Netlink(errno, ext_ack)`, with the `NLMSGERR_ATTR_*` extended acknowledgement following the status when `NLM_F_ACK_TLVS` is set, and the iterator stops there. Callers must treat that error as a failed dump and discard the messages already returned. The error also comes back through `execute_into_netns` as `NetnsInnerExecutionError::ResponseErrorHeaderParseNetlink`.
+
 ### ⛑️ Fixed
 
 - `NlMsgIter`, and so `validate_ack` and every reply parser, no longer negates the `NLMSG_ERROR` error code unchecked: a code that is neither 0 nor a negative errno (`i32::MIN`, which panicked in debug builds and wrapped in release builds, or a positive value, which came back as a negative errno) is now `NlMsgHeaderParseError::Io` (`InvalidData`) and ends the iteration.
+- `NLMSG_DONE` payloads are now consumed whole, so a message following one in the same reader is read from its header. The status is only read from an `NLMSG_DONE` with `NLM_F_MULTI`, which the netlink core always sets on the end of a dump: one without the flag, such as the batch end of nfnetlink_log carrying a `struct nfgenmsg`, still ends the iteration whatever its payload. An empty payload, as sent by the audit subsystem and genetlink families such as devlink, team and smc, still ends the dump successfully. Otherwise a payload of 1 to 3 bytes, or a status that is neither 0 nor a negative errno, is reported as `NlMsgHeaderParseError::Io` with `std::io::ErrorKind::InvalidData`.
+- `NlMsgIter` now ends after any error it returns. A message header or `NLMSG_ERROR` payload cut short by the end of the reader, an `NLMSG_NOOP` shorter than its header or cut short, and `NlMsgHeaderParseError::DataLoss` (`NLMSG_OVERRUN`) used to leave it running: the next call read again from a reader left at an unknown position, and on a truncated stream returned `UnexpectedEof` forever, so `collect()` never returned. `NlMsgIter::has_parsed_error` is now set after every error.
 
 ## 0.3.0 - 2026-11-30
 
