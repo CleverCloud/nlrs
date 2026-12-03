@@ -270,7 +270,16 @@ impl<Snd: Write + AsRef<[u8]>, Rcv: Write + AsRef<[u8]> + AsMut<[u8]>> std::os::
     for NetlinkSocket<Snd, Rcv, NlSocket>
 {
     fn as_raw_fd(&self) -> std::os::unix::prelude::RawFd {
-        self.socket.fd
+        self.socket.as_raw_fd()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<Snd: Write + AsRef<[u8]>, Rcv: Write + AsRef<[u8]> + AsMut<[u8]>> std::os::fd::AsFd
+    for NetlinkSocket<Snd, Rcv, NlSocket>
+{
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.socket.as_fd()
     }
 }
 
@@ -295,9 +304,33 @@ impl<Snd: Write + AsRef<[u8]>, Rcv: Write + AsRef<[u8]> + AsMut<[u8]>>
     /// with [`crate::netlink::socket::SOCK_NONBLOCK`] through
     /// [`NlSocket::open_with_flags`] is already non-blocking.
     pub fn new(socket: NetlinkSocket<Snd, Rcv, NlSocket>) -> Result<Self, std::io::Error> {
-        set_nonblocking(socket.socket.fd)?;
+        use std::os::fd::AsRawFd;
+
+        set_nonblocking(socket.as_raw_fd())?;
+        // SAFETY: the NlSocket owns its descriptor, so it stays open while the NetlinkSocket
+        // holds it. tokio also needs it for the whole life of the AsyncFd, which is only
+        // assumed: `socket` is public and `AsyncFd::get_mut` is safe, so code swapping the
+        // NlSocket out, which `get_mut` forbids, closes the registered descriptor
         let socket = unsafe { tokio::io::unix::AsyncFd::register(socket)? };
         Ok(Self { socket })
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "tokio-socket"))]
+impl<Snd: Write + AsRef<[u8]>, Rcv: Write + AsRef<[u8]> + AsMut<[u8]>> std::os::fd::AsRawFd
+    for AsyncNetlinkSocket<Snd, Rcv>
+{
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.socket.as_raw_fd()
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "tokio-socket"))]
+impl<Snd: Write + AsRef<[u8]>, Rcv: Write + AsRef<[u8]> + AsMut<[u8]>> std::os::fd::AsFd
+    for AsyncNetlinkSocket<Snd, Rcv>
+{
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.socket.as_fd()
     }
 }
 
