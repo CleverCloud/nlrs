@@ -6,19 +6,32 @@ use crate::netlink::msg::{
     types::{NLMSG_DONE, NLMSG_ERROR},
     validate_ack,
 };
+use crate::netlink::socket::{DatagramTooLarge, NL_SOCKET_DUMP_SIZE};
 use std::collections::VecDeque;
 
 const EPERM: i32 = 1;
 
 /// a file descriptor handing out one crafted datagram, or error, per read
+///
+/// like `NlSocket`, it keeps a datagram larger than the buffer queued and reports its length
 struct Datagrams(VecDeque<std::io::Result<Vec<u8>>>);
 
 impl Read for Datagrams {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let datagram = self
             .0
-            .pop_front()
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))??;
+            .front()
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+        if let Ok(datagram) = datagram
+            && datagram.len() > buf.len()
+        {
+            return Err(DatagramTooLarge {
+                datagram_len: datagram.len(),
+                buffer_len: buf.len(),
+            }
+            .into());
+        }
+        let datagram = self.0.pop_front().expect("checked above")?;
         buf[..datagram.len()].copy_from_slice(&datagram);
         Ok(datagram.len())
     }
@@ -166,6 +179,16 @@ fn receive_retries_an_interrupted_read() {
     assert!(socket.socket.0.is_empty());
 }
 
+#[test]
+fn receive_reads_a_datagram_larger_than_the_dump_size() {
+    let large = message(0x10, NLM_F_MULTI, 2, &[0; NL_SOCKET_DUMP_SIZE + 4]);
+    let done = message(NLMSG_DONE, NLM_F_MULTI, 2, &[0; 4]);
+    let mut socket = socket(2, 2, vec![large.clone(), done.clone()]);
+
+    assert_eq!(socket.receive().unwrap(), large.len() + done.len());
+    assert_eq!(socket.rcv_buffer.get_ref(), &[large, done].concat());
+}
+
 #[cfg(target_os = "linux")]
 mod kernel {
     use super::*;
@@ -241,6 +264,130 @@ mod kernel {
         send_to(&sender, receiver.socket_address.pid, &ack(1, 0));
 
         let error = receiver.recv(&mut [0; 64]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    /// the kernel answers it with an `EOPNOTSUPP` error echoing the whole request, so a request
+    /// longer than [`NL_SOCKET_DUMP_SIZE`] gets a longer reply, without any privilege
+    fn oversized_request(seq: u32) -> Vec<u8> {
+        message(0x7fff, NLM_F_REQUEST, seq, &[0; NL_SOCKET_DUMP_SIZE])
+    }
+
+    const EOPNOTSUPP: i32 = 95;
+
+    /// bound on a wait for a reply the kernel queues before `send` returns
+    const TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    #[cfg(feature = "tokio-socket")]
+    fn timed_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    fn too_large(error: &std::io::Error) -> DatagramTooLarge {
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+        *error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<DatagramTooLarge>())
+            .unwrap()
+    }
+
+    #[test]
+    fn recv_from_reports_a_datagram_larger_than_the_buffer() {
+        let receiver = autobound(NlSocketType::NETLINK_USERSOCK, SOCK_NONBLOCK);
+        let sender = NlSocket::open(NlSocketType::NETLINK_USERSOCK).unwrap();
+        send_to(&sender, receiver.socket_address.pid, &[0; 40000]);
+
+        let error = receiver.recv_from(&mut [0; 32768]).unwrap_err();
+        assert_eq!(
+            too_large(&error),
+            DatagramTooLarge {
+                datagram_len: 40000,
+                buffer_len: 32768
+            }
+        );
+        // the kernel discarded the datagram
+        let error = receiver.recv_from(&mut [0; 65536]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn read_leaves_a_datagram_larger_than_the_buffer_queued() {
+        use crate::netlink::msg::{flags::NLM_F_ACK, types::NLMSG_NOOP};
+
+        let mut socket = autobound(NlSocketType::NETLINK_ROUTE, SOCK_NONBLOCK);
+        // acknowledged with an NLMSG_ERROR message longer than a header
+        socket
+            .send(&message(NLMSG_NOOP, NLM_F_REQUEST | NLM_F_ACK, 1, &[]))
+            .unwrap();
+
+        let error = socket.read(&mut [0; NlMsgHeader::SIZE]).unwrap_err();
+        let too_large = too_large(&error);
+        assert_eq!(too_large.buffer_len, NlMsgHeader::SIZE);
+
+        let mut buffer = vec![0; too_large.datagram_len];
+        assert_eq!(socket.read(&mut buffer).unwrap(), too_large.datagram_len);
+        let header = NlMsgHeader::read(&mut buffer.as_slice()).unwrap();
+        assert_eq!(({ header.r#type }, { header.seq }), (NLMSG_ERROR, 1));
+    }
+
+    #[test]
+    fn receive_reads_a_reply_larger_than_the_dump_size() {
+        let mut socket =
+            NetlinkSocket::vectored_from_socket(autobound(NlSocketType::NETLINK_ROUTE, 0));
+        // a lost reply fails the test instead of blocking it
+        socket
+            .socket
+            .set_receive_timeout(Some(TEST_TIMEOUT))
+            .unwrap();
+        socket.write_all(&oversized_request(1)).unwrap();
+        socket.send().unwrap();
+
+        let len = socket.receive().unwrap();
+        assert!(len > NL_SOCKET_DUMP_SIZE, "{len}");
+        assert!(matches!(
+            validate_ack(&mut socket),
+            Err(NlMsgHeaderParseError::Netlink(EOPNOTSUPP, _))
+        ));
+    }
+
+    #[cfg(feature = "tokio-socket")]
+    #[test]
+    fn async_receive_reads_a_reply_larger_than_the_dump_size() {
+        timed_runtime().block_on(async {
+            let mut socket = AsyncNetlinkSocket::new(NetlinkSocket::vectored_from_socket(
+                autobound(NlSocketType::NETLINK_ROUTE, SOCK_NONBLOCK),
+            ))
+            .unwrap();
+            socket.write_all(&oversized_request(1)).unwrap();
+            socket.send().await.unwrap();
+
+            let len = tokio::time::timeout(TEST_TIMEOUT, socket.receive())
+                .await
+                .expect("no reply in time")
+                .unwrap();
+            assert!(len > NL_SOCKET_DUMP_SIZE, "{len}");
+            assert!(matches!(
+                validate_ack(&mut socket),
+                Err(NlMsgHeaderParseError::Netlink(EOPNOTSUPP, _))
+            ));
+        });
+    }
+
+    #[test]
+    fn recv_and_read_drop_a_large_datagram_from_another_port() {
+        let mut receiver = autobound(NlSocketType::NETLINK_USERSOCK, SOCK_NONBLOCK);
+        let sender = NlSocket::open(NlSocketType::NETLINK_USERSOCK).unwrap();
+
+        send_to(&sender, receiver.socket_address.pid, &[0; 128]);
+        let error = receiver.recv(&mut [0; 64]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+
+        send_to(&sender, receiver.socket_address.pid, &[0; 128]);
+        let error = receiver.read(&mut [0; 64]).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 
