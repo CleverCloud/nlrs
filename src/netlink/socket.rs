@@ -2,6 +2,7 @@
 use std::ffi::c_int;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::time::Duration;
 
 unsafe extern "C" {
     /* sys/socket.h */
@@ -30,12 +31,61 @@ unsafe extern "C" {
         optval: *const core::ffi::c_void,
         optlen: usize,
     ) -> i32;
+    #[doc(hidden)]
+    fn getsockopt(
+        sockfd: i32,
+        level: i32,
+        optname: i32,
+        optval: *mut core::ffi::c_void,
+        optlen: *mut u32,
+    ) -> i32;
 
     /* unistd.h */
     #[doc(hidden)]
     fn getpid() -> i32;
     #[doc(hidden)]
     fn close(__fd: i32) -> i32;
+}
+
+// `SOL_SOCKET` and `SO_RCVTIMEO_OLD` from `<asm/socket.h>`. Every kernel supports the old
+// option, with a `struct __KernelOldTimeval`; `SO_RCVTIMEO_NEW` (Linux 5.1), which 32-bit
+// C libraries with a 64-bit `time_t` use, only differs by its 64-bit fields.
+const MIPS: bool = cfg!(any(
+    target_arch = "mips",
+    target_arch = "mips32r6",
+    target_arch = "mips64",
+    target_arch = "mips64r6",
+));
+const SPARC: bool = cfg!(any(target_arch = "sparc", target_arch = "sparc64"));
+const POWERPC: bool = cfg!(any(target_arch = "powerpc", target_arch = "powerpc64"));
+const SOL_SOCKET: i32 = if MIPS || SPARC { 0xffff } else { 1 };
+const SO_RCVTIMEO_OLD: i32 = if MIPS {
+    0x1006
+} else if SPARC {
+    0x2000
+} else if POWERPC {
+    18
+} else {
+    20
+};
+
+/// `__kernel_long_t`: `long`, except on x32 where it is 64 bits wide
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "32"))]
+type KernelLong = i64;
+#[cfg(not(all(target_arch = "x86_64", target_pointer_width = "32")))]
+type KernelLong = core::ffi::c_long;
+
+/// `__kernel_suseconds_t`: an `int` on sparc64, `__kernel_long_t` elsewhere
+#[cfg(target_arch = "sparc64")]
+type KernelSuseconds = i32;
+#[cfg(not(target_arch = "sparc64"))]
+type KernelSuseconds = KernelLong;
+
+/// `struct __KernelOldTimeval`, the value of `SO_RCVTIMEO_OLD`
+#[repr(C)]
+struct KernelOldTimeval {
+    tv_sec: KernelLong,
+    tv_usec: KernelSuseconds,
 }
 
 /// netlink socket address
@@ -87,6 +137,7 @@ pub const SOCK_NONBLOCK: i32 = 0x4000;
     target_arch = "sparc64",
 )))]
 pub const SOCK_NONBLOCK: i32 = 0x0800;
+
 pub const NL_SOCKET_DUMP_SIZE: usize = i16::MAX as usize + 1;
 // TODO NL_SOCKET_BUFFER_SIZE (sysconf(_SC_PAGESIZE) < 8192L ? sysconf(_SC_PAGESIZE) : 8192L)
 
@@ -335,6 +386,126 @@ impl NlSocket {
         }
     }
 
+    /// set the receive timeout of the socket (`SO_RCVTIMEO`), like
+    /// [`std::net::UdpSocket::set_read_timeout`]
+    ///
+    /// A blocking [`NlSocket::recv`] or [`NlSocket::recv_from`] that waits longer than the
+    /// timeout for a datagram then fails with [`std::io::ErrorKind::WouldBlock`] (`EAGAIN`).
+    /// `None` clears the timeout, so receiving waits until a datagram arrives. A zero
+    /// [`Duration`] is refused with [`std::io::ErrorKind::InvalidInput`], since the kernel
+    /// reads a zero timeout as no timeout.
+    ///
+    /// The timeout is passed in microseconds, a non-zero duration shorter than one microsecond
+    /// becoming one microsecond, and the kernel rounds it up to a whole clock tick. A timeout
+    /// longer than the kernel counts in clock ticks, about 24.8 days on a 32-bit kernel with
+    /// `HZ=1000`, becomes no timeout, and seconds are capped to `i32::MAX` on 32-bit targets
+    /// other than x32.
+    ///
+    /// The timeout bounds each wait for a datagram, not a whole call: [`NlSocket::recv`] waits
+    /// again after dropping a datagram from another port, and
+    /// [`crate::socket::NetlinkSocket::receive`] after each datagram of a dump.
+    ///
+    /// With a timeout set, a signal interrupts a blocking [`NlSocket::recv`] or
+    /// [`NlSocket::recv_from`] with [`std::io::ErrorKind::Interrupted`] even when its handler
+    /// was installed with `SA_RESTART`, see signal(7).
+    /// [`crate::socket::NetlinkSocket::receive`] retries it, starting the timeout again.
+    ///
+    /// It does not apply to the non-blocking socket of `AsyncNetlinkSocket`, see its `receive`.
+    ///
+    /// ```rust
+    /// use nlrs::netlink::socket::{NlSocket, NlSocketType};
+    /// use std::time::Duration;
+    ///
+    /// let socket = NlSocket::new(NlSocketType::NETLINK_ROUTE)?;
+    /// socket.set_receive_timeout(Some(Duration::from_millis(100)))?;
+    ///
+    /// // no request was sent, so no reply comes
+    /// let error = socket.recv(&mut [0; 64]).unwrap_err();
+    /// assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn set_receive_timeout(&self, timeout: Option<Duration>) -> Result<(), std::io::Error> {
+        let value = match timeout {
+            Some(timeout) if timeout.is_zero() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "cannot set a 0 duration timeout",
+                ));
+            }
+            Some(timeout) => {
+                let mut value = KernelOldTimeval {
+                    tv_sec: KernelLong::try_from(timeout.as_secs()).unwrap_or(KernelLong::MAX),
+                    // below 1_000_000, so it fits in every suseconds type
+                    tv_usec: timeout.subsec_micros() as KernelSuseconds,
+                };
+                // a zero timeval would clear the timeout
+                if value.tv_sec == 0 && value.tv_usec == 0 {
+                    value.tv_usec = 1;
+                }
+                value
+            }
+            None => KernelOldTimeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+        };
+
+        unsafe {
+            if setsockopt(
+                self.fd.as_raw_fd(),
+                SOL_SOCKET,
+                SO_RCVTIMEO_OLD,
+                core::ptr::from_ref(&value).cast(),
+                core::mem::size_of::<KernelOldTimeval>(),
+            ) == -1
+            {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// get the receive timeout of the socket (`SO_RCVTIMEO`), like
+    /// [`std::net::UdpSocket::read_timeout`]
+    ///
+    /// `None` means receiving waits until a datagram arrives. The kernel keeps the timeout in
+    /// clock ticks, so the value read back is the one set with
+    /// [`NlSocket::set_receive_timeout`] rounded up to a whole tick, and a timeout too long
+    /// for the kernel, which it keeps as no timeout, reads back as `None`.
+    pub fn receive_timeout(&self) -> Result<Option<Duration>, std::io::Error> {
+        let mut value = KernelOldTimeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut value_len = core::mem::size_of::<KernelOldTimeval>() as u32;
+
+        if unsafe {
+            getsockopt(
+                self.fd.as_raw_fd(),
+                SOL_SOCKET,
+                SO_RCVTIMEO_OLD,
+                core::ptr::from_mut(&mut value).cast(),
+                core::ptr::from_mut(&mut value_len),
+            )
+        } == -1
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        if value.tv_sec == 0 && value.tv_usec == 0 {
+            return Ok(None);
+        }
+        // the kernel never returns a negative timeout nor a microsecond count above a second
+        let seconds = u64::try_from(value.tv_sec)
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        let micros = u32::try_from(value.tv_usec)
+            .ok()
+            .filter(|micros| *micros < 1_000_000)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+        Ok(Some(Duration::new(seconds, micros * 1000)))
+    }
+
     /// send bytes from a netlink socket
     ///
     /// be carefull, you must provide the entire message here
@@ -362,6 +533,9 @@ impl NlSocket {
     /// set, can make it fail with [`std::io::ErrorKind::Interrupted`] while it waits, as
     /// [`Read::read`] may: no datagram was consumed, so it can be called again.
     ///
+    /// with a receive timeout set by [`NlSocket::set_receive_timeout`], it fails with
+    /// [`std::io::ErrorKind::WouldBlock`] (`EAGAIN`) when no datagram comes in time.
+    ///
     /// be carefull, you must provide a big enough buffer, otherwise, you will lost part of a message
     pub fn recv(&self, buffer: &mut [u8]) -> Result<usize, std::io::Error> {
         loop {
@@ -377,6 +551,9 @@ impl NlSocket {
     ///
     /// like [`NlSocket::recv`], a signal can make it fail with
     /// [`std::io::ErrorKind::Interrupted`] while it waits, without consuming a datagram.
+    ///
+    /// with a receive timeout set by [`NlSocket::set_receive_timeout`], it fails with
+    /// [`std::io::ErrorKind::WouldBlock`] (`EAGAIN`) when no datagram comes in time.
     ///
     /// be carefull, you must provide a big enough buffer, otherwise, you will lost part of a message
     pub fn recv_from(&self, buffer: &mut [u8]) -> Result<(usize, sockaddr_nl), std::io::Error> {
@@ -757,6 +934,58 @@ mod tests {
         assert_ne!(first.socket_address.pid, 0);
         assert_ne!(second.socket_address.pid, 0);
         assert_ne!(first.socket_address.pid, second.socket_address.pid);
+    }
+
+    #[test]
+    fn receive_timeout_round_trips() {
+        let socket = NlSocket::open(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
+        assert_eq!(socket.receive_timeout().expect("get timeout"), None);
+
+        // whole seconds, so the kernel's rounding to clock ticks keeps them exact
+        let timeout = Duration::from_secs(15410);
+        socket
+            .set_receive_timeout(Some(timeout))
+            .expect("set timeout");
+        assert_eq!(
+            socket.receive_timeout().expect("get timeout"),
+            Some(timeout)
+        );
+
+        socket.set_receive_timeout(None).expect("clear timeout");
+        assert_eq!(socket.receive_timeout().expect("get timeout"), None);
+    }
+
+    #[test]
+    fn receive_timeout_refuses_zero() {
+        let socket = NlSocket::open(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
+        socket
+            .set_receive_timeout(Some(Duration::from_secs(1)))
+            .expect("set timeout");
+
+        let error = socket
+            .set_receive_timeout(Some(Duration::ZERO))
+            .expect_err("a zero timeout must be refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        // the timeout in place is kept
+        assert_eq!(
+            socket.receive_timeout().expect("get timeout"),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn receive_timeout_rounds_a_nanosecond_up() {
+        let socket = NlSocket::open(NlSocketType::NETLINK_ROUTE).expect("open netlink socket");
+        socket
+            .set_receive_timeout(Some(Duration::from_nanos(1)))
+            .expect("set timeout");
+
+        // truncated to zero microseconds, it would have cleared the timeout
+        let timeout = socket.receive_timeout().expect("get timeout");
+        assert!(
+            timeout.is_some_and(|timeout| timeout >= Duration::from_micros(1)),
+            "got {timeout:?}"
+        );
     }
 
     /// Needs `CAP_NET_ADMIN` over a network namespace, for instance a disposable one:
