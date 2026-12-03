@@ -4,12 +4,26 @@ use crate::{
     netlink::msg::{NlMsgHeader, flags::NLM_F_REQUEST},
 };
 
+/// `struct genlmsghdr`, the generic netlink header following the netlink one
+///
+/// ```
+/// use nlrs::genetlink::msg::{CTRL_CMD_GETFAMILY, GeNlMsgHeader};
+///
+/// let bytes = [CTRL_CMD_GETFAMILY, 2, 0, 0];
+/// let header = GeNlMsgHeader::read(&mut bytes.as_slice()).unwrap();
+/// // the struct is packed: copy the fields out, a reference to one is refused (E0793)
+/// let (cmd, version, reserved) = (header.cmd, header.version, header.reserved);
+/// assert_eq!((cmd, version, reserved), (CTRL_CMD_GETFAMILY, 2, 0));
+/// ```
 #[derive(Debug)]
 #[repr(C, packed)]
 pub struct GeNlMsgHeader {
-    cmd: u8,
-    version: u8,
-    reserved: u16,
+    /// command of the family
+    pub cmd: u8,
+    /// version of the family interface
+    pub version: u8,
+    /// unused, 0
+    pub reserved: u16,
 }
 
 // SAFETY: #[repr(C, packed)] with integer fields only, so every byte pattern is valid.

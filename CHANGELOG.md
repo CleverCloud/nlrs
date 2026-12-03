@@ -7,10 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### ✨ Added
+
+- Link dumps and `GetLinkMsgBuilder` read the link type and flags of the `ifinfomsg` header: `LinkDetails` and `RawLinkDetails` gain `link_type` (`ifi_type`, see `link_types`) and `flags` (`ifi_flags`, see `devices_flags`). A caller can now keep the links that are administratively up (`IFF_UP`), or skip loopback (`IFF_LOOPBACK`, `ARPHRD_LOOPBACK`) and non-Ethernet links.
+- `rtnetlink::link::link_types` holds the common `ARPHRD_*` link hardware types: `ARPHRD_ETHER`, `ARPHRD_LOOPBACK`, `ARPHRD_NONE` (tun, wireguard), the ip tunnel types, ...
+- The fields of `IfInfoMsg` and `GeNlMsgHeader` are public, like those of `IfAddrMsg`, `RtMsg`, `NdMsg` and `NlMsgHeader`, so a header read with `IfInfoMsg::read` or `GeNlMsgHeader::read` can be inspected.
+
 ### ✍️ Changed
 
 - **Behaviour change:** a dump that fails is no longer returned as a successful, empty or truncated list. `NlMsgIter`, and so every dump parser and `call`, now reads the status the kernel puts in the `NLMSG_DONE` message ending a dump: a negative status, such as `-EINVAL` from a strict-checking validation or `-EMSGSIZE`, is returned as `NlMsgHeaderParseError::Netlink(errno, ext_ack)`, with the `NLMSGERR_ATTR_*` extended acknowledgement following the status when `NLM_F_ACK_TLVS` is set, and the iterator stops there. Callers must treat that error as a failed dump and discard the messages already returned. The error also comes back through `execute_into_netns` as `NetnsInnerExecutionError::ResponseErrorHeaderParseNetlink`.
 - **Breaking:** the ipvs `ServiceAttribute::Netmask(u32)` becomes `ServiceAttribute::Netmask([u8; 4])`, the 4 bytes the kernel sends, which is also what `NewServiceMessageBuilder::set_netmask` takes. The kernel sends `IPVS_SVC_ATTR_NETMASK` as a `__be32` holding the mask octets for an ipv4 service and the prefix length, in host byte order, for an ipv6 service; the `u32` was decoded little-endian, so an ipv4 `255.255.255.0` came back as `0x00ffffff` on every host. Patterns on `Netmask(n)` get the bytes, and the old value is `u32::from_le_bytes(bytes)`: use `std::net::Ipv4Addr::from(bytes)` or `u32::from_be_bytes(bytes)` for an ipv4 mask, `u32::from_ne_bytes(bytes)` for an ipv6 prefix length.
+- **Breaking:** `LinkDetails` and `RawLinkDetails` have new public fields (`link_type`, `flags`), so struct literals and exhaustive patterns must name them.
 
 ### ⛑️ Fixed
 
